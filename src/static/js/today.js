@@ -16,6 +16,24 @@ const Today = {
     errEl.hidden = true;
     let date = document.getElementById("todayDate").value;
     let data = null;
+    const highlights = document.getElementById("xp-today");
+    highlights.hidden = true;
+    const requested = date;
+    highlights.dataset.day = requested;
+    API.get("/api/explore?highlights="+encodeURIComponent(requested)).then(({items})=>{
+      if(highlights.dataset.day!==requested || !items?.length) return;
+      highlights.innerHTML = '<h3>追踪新增 · '+API.esc(requested)+'</h3>';
+      for(const hit of items){
+        const b = document.createElement("button");
+        b.className="xp-text";
+        b.textContent=hit.name+" · "+hit.score.toFixed(1)+" 分 · "+hit.title;
+        b.onclick=()=>Explorer.showHit(hit);
+        highlights.append(b,document.createElement("br"));
+      }
+      highlights.hidden=false;
+    }).catch(()=>{ if(highlights.dataset.day===requested) {
+      highlights.textContent="暂时无法加载追踪结果"; highlights.hidden=false;
+    }});
     try {
       data = await API.get("/api/today?date=" + encodeURIComponent(date));
       // 跨天/当天未运行时今天为空：自动回退到最近一个有精选的日期（最多回看 7 天）

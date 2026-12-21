@@ -7,6 +7,7 @@ import hashlib
 import difflib
 import logging
 import threading
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -574,7 +575,7 @@ class Database:
         src = Path(self.db_path)
         backup = src.with_name(f"{src.stem}.backup-{datetime.now():%Y%m%d-%H%M%S-%f}{src.suffix}")
         try:
-            with sqlite3.connect(str(backup)) as destination:
+            with closing(sqlite3.connect(str(backup))) as destination:
                 conn.backup(destination)
         except Exception:
             backup.unlink(missing_ok=True)

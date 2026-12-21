@@ -50,6 +50,26 @@ body {
 .nav-item:hover { background: var(--surface-2); color: var(--text); }
 .nav-item.active { background: var(--ink); color: #fff; }
 .nav-item.active .idx { color: rgba(255,255,255,0.5); }
+button.nav-item.nav-danger {
+  width: 100%;
+  background: transparent;
+  color: var(--red-fg);
+  border: 1px solid transparent;
+  text-align: left;
+  font-size: 13.5px;
+  padding: 9px 12px;
+}
+button.nav-item.nav-danger .idx { color: var(--red-fg); opacity: 0.78; }
+button.nav-item.nav-danger:hover { background: var(--red-bg); color: var(--red-fg); border-color: #F0D3D0; }
+.server-stopped-banner {
+  background: var(--red-bg);
+  color: var(--red-fg);
+  border: 1px solid #F0D3D0;
+  border-radius: 10px;
+  padding: 14px 18px;
+  margin-bottom: 18px;
+  font-size: 13.5px;
+}
 .sidebar-foot { margin-top: auto; padding: 0 8px; display: flex; flex-direction: column; gap: 8px; }
 .sidebar-foot a { font-size: 12.5px; color: var(--text-2); text-decoration: none; border: none; }
 .sidebar-foot a:hover { color: var(--text); }
