@@ -74,6 +74,30 @@ class ServerShutdownTests(unittest.TestCase):
         self.assertEqual(r.status_code, 403)
         self.assertFalse(exited.is_set())
 
+    def test_cross_site_simple_request_is_rejected(self):
+        # 未配置 Token 的本机模式下，其他网页可以发出免预检的跨站简单请求（text/plain、表单）；
+        # 非 JSON 请求体必须被拒绝，不能借用户的浏览器停掉服务
+        url, ctx, exited = self._start_server(token="", readonly=False)
+        r = requests.post(
+            url,
+            headers={"Content-Type": "text/plain", "Origin": "https://evil.example"},
+            data='{"confirm": true}',
+            timeout=4,
+        )
+        self.assertEqual(r.status_code, 415, r.text)
+        r = requests.post(
+            url,
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://evil.example"},
+            data='{"confirm": true}',
+            timeout=4,
+        )
+        self.assertEqual(r.status_code, 415, r.text)
+        self.assertFalse(exited.is_set())
+        # 同一请求换成 JSON 内容类型（浏览器会先发预检而服务端从不放行）才是合法调用
+        r = requests.post(url, json={"confirm": True}, timeout=4)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(exited.wait(timeout=4), "server.serve_forever() did not exit cleanly")
+
     def test_confirmed_shutdown_stops_server_and_background_loops(self):
         url, ctx, exited = self._start_server(token="tok-2", readonly=False)
         r = requests.post(

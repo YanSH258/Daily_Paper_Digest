@@ -132,9 +132,11 @@ class Explorer:
                         )
                     ]
                 for eid in ids:
-                    self.launch({}, eid, automatic=True)
-            except ValueError:
-                continue
+                    # 单个探索启动失败（如并发槽已满）只跳过它，不影响本轮其余到期的探索
+                    try:
+                        self.launch({}, eid, automatic=True)
+                    except ValueError:
+                        continue
             except Exception:
                 log.error("文献探索定时检查失败")
 
@@ -197,7 +199,7 @@ class Explorer:
                     it = self.item(db, r[0])
                     counts = db.execute(
                         """SELECT count(*),count(nullif(a.zotero_key,'')) FROM explore_hits h
-                        JOIN articles a ON a.doi=h.key OR
+                        JOIN articles a ON a.doi=h.key COLLATE NOCASE OR
                           (substr(h.key,1,6)='title:' AND a.title_hash=substr(h.key,7))
                         WHERE h.eid=? AND h.version=?""",
                         (it["id"], it["version"]),
@@ -569,8 +571,10 @@ class Explorer:
             errors = [r["error"] for r in results if r.get("error")]
             if len(errors) == len(papers):
                 raise ValueError(errors[0])
+            if len(results) != len(papers):
+                raise ValueError("模型评分结果与论文数量不一致，请重试")
             with self.connection() as db:
-                for p, r in zip(papers, results, strict=True):
+                for p, r in zip(papers, results):
                     if not r.get("error"):
                         if p.get("title_zh"):
                             r.update(
@@ -598,12 +602,10 @@ class Explorer:
                 if existing:
                     p.update(article_id=existing[0], zotero_key=existing[1])
                 else:
+                    # 检索分与 AI 分只留在 explore_hits；入库沿用手动添加的默认评分，
+                    # 不能把模型分数写成 score_model=manual
                     aid = self.ctx.db.save_manual_article(
-                        dict(
-                            p,
-                            pub_date=str(p.get("year") or ""),
-                            relevance=p.get("ai_score", p["score"]),
-                        )
+                        dict(p, pub_date=str(p.get("year") or ""))
                     )
                     if not aid:
                         raise ValueError(f"已新增 {added} 篇，部分记录冲突，请刷新核对")

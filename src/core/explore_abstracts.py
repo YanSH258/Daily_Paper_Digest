@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup
 import requests
 
 from core import explore_ai
+from core.rate_limiter import get_domain_limiter
 
 log = logging.getLogger(__name__)
 SCHEMA = """
@@ -32,11 +33,18 @@ def digest(text):
     return sha256(text.encode("utf-8")).hexdigest()
 
 
+def _acquire(url):
+    """走项目共享的域名限速；调用方把 ValueError 记为该来源本次失败。"""
+    if not get_domain_limiter().acquire(url, timeout=8):
+        raise ValueError("本地请求限流")
+
+
 def europe_pmc(dois):
     # Only public identifiers, never search text, private notes, or API credentials.
     ids = [d for d in dois if re.fullmatch(r"10\.\d{4,9}/[-a-z0-9._;()/]+", d)]
     if not ids:
         return {}
+    _acquire("https://www.ebi.ac.uk/europepmc/webservices/rest/search")
     response = requests.get(
         "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
         params={
@@ -303,6 +311,7 @@ def openaire(dois):
     if not ids:
         return {}
     url = "https://api.openaire.eu/search/publications"
+    _acquire(url)
     response = requests.get(
         url, params={"doi": ",".join(ids), "format": "json", "size": 20}, timeout=15
     )

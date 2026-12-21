@@ -139,6 +139,40 @@ class ExplorerTest(unittest.TestCase):
         self.assertFalse(self.get(id=eid, version=1)["answers"])
         self.post("save", id=eid, version=1, keys=["unknown"], status=400)
 
+    def test_score_rejects_result_count_mismatch(self):
+        # 模型返回的评分条数与所选论文不一致时必须报错，不能静默丢弃后报告成功
+        eid = self.post("create", mode="keyword", query="test")["id"]
+        self.get(id=eid)
+        choice = dict(id=eid, version=1, keys=["10.1234/test"])
+        with patch("core.explore_ai.score", return_value=[]):
+            self.post("score", status=400, **choice)
+        self.assertNotIn("ai_score", self.get(id=eid)["papers"][0])
+
+    def test_saved_article_keeps_manual_score_provenance(self):
+        # 入库不写入检索分 / AI 分：文章沿用手动添加的默认评分并如实标注来源
+        eid = self.post("create", mode="keyword", query="test")["id"]
+        self.get(id=eid)
+        choice = dict(id=eid, version=1, keys=["10.1234/test"])
+        with patch("core.explore_ai.score", return_value=[dict(ai_score=3)]):
+            self.post("score", **choice)
+        self.post("save", **choice)
+        with self.ctx.explorer.connection() as db:
+            row = db.execute(
+                "select relevance,score_model,score_basis from articles where doi=?",
+                ("10.1234/test",),
+            ).fetchone()
+        self.assertEqual(tuple(row), (8.0, "manual", "manual"))
+        self.assertEqual(self.get(id=eid)["papers"][0]["ai_score"], 3)
+
+    def test_saved_count_matches_doi_case_insensitively(self):
+        eid = self.post("create", mode="keyword", query="test")["id"]
+        self.get(id=eid)
+        self.post("save", id=eid, version=1, keys=["10.1234/test"])
+        # 旧库里可能存着大写 DOI 的同一篇文章，已入库计数不能漏掉它
+        with self.ctx.explorer.connection() as db:
+            db.execute("update articles set doi=? where doi=?", ("10.1234/Test", "10.1234/test"))
+        self.assertEqual(self.get()["items"][0]["saved_count"], 1)
+
     @patch("core.explore_ai._complete", return_value="中文摘要")
     @patch("core.abstract_sources.lookup")
     def test_abstract_recovery_and_translation(self, lookup, complete):

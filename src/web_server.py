@@ -2790,6 +2790,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/server/shutdown":
                 if not self._require_token():
                     return
+                # 只接受 JSON：未配置 Token 的本机模式下，其他网页发来的免预检跨站简单请求
+                # （text/plain、表单）会在这里被拒绝，无法借用户的浏览器停掉服务
+                if self.headers.get_content_type() != "application/json":
+                    self._json_response({"error": "需要 JSON 请求"}, code=415)
+                    return
                 data = _read_json_body(self) or {}
                 try:
                     confirmed = parse_json_bool(data, "confirm", default=False)

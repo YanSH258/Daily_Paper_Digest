@@ -99,4 +99,3 @@ class PublicMetadataTests(unittest.TestCase):
             {"doi":"10.1234/other","abstractText":"Wrong"}
         ]}}
         self.assertEqual(europe_pmc([doi])[doi]["abstract"], "Original")
-
