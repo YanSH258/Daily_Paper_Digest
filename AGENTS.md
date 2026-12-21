@@ -17,6 +17,8 @@
 - `src/processing.py`：日期准入与评分队列策略（纯函数，无副作用）；`src/utils/backlog.py`：存量处置（只读预览 / 备份后迁移 / 可恢复）；`src/utils/presets.py`：来源预设的导入与导出（`--import-sources` / `--export-sources`）。
 - `src/core/notifier.py`、`src/utils/`：报告、推送、引用导出、周报、相似度和期刊指标。
 - `src/core/batch_tasks.py`：后台 Zotero / 标题翻译任务，复用 `task_runs` 保存逐项进度，运行时使用配置快照并提供显式失败重试；服务重启只标记中断，不自动重放外部操作。
+- `src/core/explorer.py`、`src/core/explore_*.py`、`src/core/abstract_*.py`：文献探索。`explorer.py` 管理探索、版本与定时更新，`explore_search.py` 检索排序，`explore_intent.py` / `explore_ai.py` 生成英文检索计划与模型调用，`explore_abstracts.py` 调度摘要补查，`abstract_sources.py` 查询元数据、`abstract_web.py` 核验出版页面与开放 PDF；界面在 `src/static/js/explorer.js` 与 `src/static/css/explorer.css`，样式只用 `tokens.css` 的变量。
+- `src/integrations/explore_zotero.py`：探索结果导入 Zotero 与桌面同步状态核验；`zotero_client.py` 供各入口复用。
 - `src/web_server.py`：标准库 ThreadingHTTPServer、API、TaskRunner、设置热更新和静态资源。
 - `src/mcp_server.py`：MCP 服务器（`daily-paper-mcp`），把 HTTP API 包装为 25 个语义化工具供 AI agent 调用；薄层转换，业务逻辑不得下沉到此处。
 - `src/static/`：原生 HTML/CSS/JavaScript，无前端构建步骤；页面使用共享 API 封装。
@@ -36,6 +38,16 @@
 - 存量处置只用 `utils.backlog`：真实库执行前必须备份并经用户确认，禁止程序升级或首次启动时自动迁移。
 - OpenAlex 走共享限速与串行门控（429 封顶 60 秒，读 `Retry-After`），可选 `openalex.api_key`；arXiv 优先分类 RSS（`rss.arxiv.org`），查询 API 回退需 3 秒节流。
 - 按 DOI 补全元数据的顺序是先 OpenAlex、缺字段或未收录时回退 Crossref（新发表文献常已进 Crossref 但还没进 OpenAlex），补充来源要如实回传；arXiv 链接或编号（含 `10.48550/arXiv.*`）走 arXiv `id_list` 接口，且不得把 arXiv 链接写进 `doi` 字段。
+
+## 文献探索
+
+- 从 `/#explorer` 经 `/api/explore` 调用项目内模块，须可脱离本机 Agent 运行。候选与 `articles` 分开存放，不进入日报评分队列，也不套用日报日期窗口；仅主动保存或确认导入时才写入 `articles`，删除探索只清理所属版本、候选及回答，保留个人文献库和 Zotero 条目。
+- `explorations`、`explore_versions`、`explore_hits`、`explore_answers` 及摘要缓存表随模块初始化以 `CREATE TABLE IF NOT EXISTS` 创建，只新增空表，不改动既有表。操作按探索 ID、版本和论文键校验；成功后原子写入新版本，失败保留上次结果，部分来源失败展示警告。
+- 普通检索不调用模型；仅显式启用检索词生成、翻译、评分或提问时发送必要材料，每次操作的调用次数有上限，复用全局设置的 OpenAI 兼容服务商、Base URL、API Key 和模型名，不硬编码供应商或另存密钥。定时更新不调用模型，归档或只读时暂停。检索分、AI 分与日报分分开，回答按当版原始排名核对引用并注明依据范围。
+- 摘要补查由 `explore_abstracts.py` 调度，`abstract_sources.py` 查询元数据，`abstract_web.py` 核验出版页面及开放 PDF：仅 https、解析后校验 IP 为公网地址、逐跳校验重定向并限制大小与时长。摘要和译文独立缓存，不修改排名。
+- 用户提供的种子 PDF 以 base64 随请求上传，仅在内存中解析首页 DOI，不落盘。
+- Zotero 导入先保存本地，再按已有同步键和 DOI 查重；已有条目复用并补分类或标签，分别报告部分失败，重试避免重复创建。云端写入后可通过本机只读 Local API（仅回环地址、绕过代理、限时）核验同一用户库的分类与条目同步状态，延迟不误报云端失败。
+- 网页停止服务 `POST /api/server/shutdown`：复用 readonly 与 Token 检查，只接受 JSON 请求体并要求 `confirm: true`；响应返回后延迟停止调度与探索循环并退出进程，进行中的后台任务随进程中断。
 
 ## 数据与配置约束
 

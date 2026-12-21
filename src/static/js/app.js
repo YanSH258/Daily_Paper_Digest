@@ -3,6 +3,67 @@
 
 const App = {
   _cursor: 0,
+  _topicsTimer: null,
+  _statusTimer: null,
+  _stopping: false,
+
+  async shutdownServer() {
+    if (this._stopping) return;
+    const ok = await UI.confirm({
+      title: "停止网页服务",
+      message: "确定要停止 Daily Paper Digest 网页服务进程吗？停止后当前页面将断开连接，需要重新启动服务才能再次访问。",
+      confirmText: "停止服务",
+      danger: true,
+    });
+    if (!ok) return;
+    const navBtn = document.getElementById("nav-shutdown");
+    const settingsBtn = document.getElementById("settingsShutdownBtn");
+    const msgEl = document.getElementById("shutdownMsg");
+    const setBusy = (disabled, navText, settingsText) => {
+      if (navBtn) {
+        navBtn.disabled = disabled;
+        navBtn.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#i-power"/></svg>${API.esc(navText)}`;
+      }
+      if (settingsBtn) {
+        settingsBtn.disabled = disabled;
+        settingsBtn.textContent = settingsText;
+      }
+    };
+    this._stopping = true;
+    setBusy(true, "正在停止…", "正在停止…");
+    if (msgEl) {
+      msgEl.className = "small muted";
+      msgEl.textContent = "正在停止服务进程…";
+    }
+    try {
+      await API.post("/api/server/shutdown", { confirm: true });
+      if (this._topicsTimer) { clearInterval(this._topicsTimer); this._topicsTimer = null; }
+      if (this._statusTimer) { clearInterval(this._statusTimer); this._statusTimer = null; }
+      setBusy(true, "服务已停止", "服务已停止");
+      if (msgEl) {
+        msgEl.className = "small ok";
+        msgEl.textContent = "服务进程已停止，可以安全关闭此标签页。";
+      }
+      const mainEl = document.querySelector("main");
+      if (mainEl && !document.getElementById("serverStoppedBanner")) {
+        const banner = document.createElement("div");
+        banner.id = "serverStoppedBanner";
+        banner.className = "server-stopped-banner";
+        banner.setAttribute("role", "status");
+        banner.textContent = "Daily Paper Digest 服务进程已停止，当前页面已断开连接，可安全关闭此标签页；如需再次使用请重新启动服务。";
+        mainEl.prepend(banner);
+      }
+      UI.toast("服务进程已停止", "success");
+    } catch (e) {
+      this._stopping = false;
+      setBusy(false, "停止服务", "⏻ 停止服务进程");
+      if (msgEl) {
+        msgEl.className = "small err";
+        msgEl.textContent = e.message || "停止服务失败";
+      }
+      UI.toast(e.message || "停止服务失败", "error");
+    }
+  },
 };
 
 const Theme = {
@@ -42,6 +103,7 @@ const Theme = {
 
 const VIEW_TITLES = {
   today: "今日精选",
+  explorer: "文献探索",
   database: "文献库",
   reading: "阅读清单",
   topics: "研究专题",
@@ -55,6 +117,7 @@ const VIEW_TITLES = {
 
 const VIEW_LOADERS = {
   today: () => Today.load(),
+  explorer: () => Explorer.load(),
   database: () => { Library.load(); Library.loadTags(); },
   reading: () => Reading.load(),
   topics: () => Topics.load(),
@@ -76,10 +139,11 @@ function setNavOpen(open) {
 }
 
 function showView(name) {
+  if (name !== "explorer" && location.hash === "#explorer") history.replaceState(null, "", location.pathname + location.search);
   document.querySelectorAll(".view").forEach((v) => { v.hidden = true; });
   const target = document.getElementById("view-" + name);
   if (target) target.hidden = false;
-  document.querySelectorAll(".nav-item").forEach((n) => {
+  document.querySelectorAll(".nav-item[data-view]").forEach((n) => {
     const active = n.dataset.view === name;
     n.classList.toggle("active", active);
     if (active) n.setAttribute("aria-current", "page");
@@ -93,7 +157,7 @@ function showView(name) {
 }
 
 function init() {
-  document.querySelectorAll(".nav-item").forEach((n) => {
+  document.querySelectorAll(".nav-item[data-view]").forEach((n) => {
     n.addEventListener("click", () => showView(n.dataset.view));
   });
   document.getElementById("mobileNavToggle")?.addEventListener("click", () => {
@@ -144,11 +208,11 @@ function init() {
     }
   }
 
-  showView("today");
+  showView(location.hash === "#explorer" ? "explorer" : "today");
   Topics.loadTopicOptions();
-  setInterval(() => Topics.loadTopicOptions(), 60000);
+  App._topicsTimer = setInterval(() => Topics.loadTopicOptions(), 60000);
   Tasks.loadStatus();
-  setInterval(() => {
+  App._statusTimer = setInterval(() => {
     // 任务状态轮询：仅更新 DOM，不打扰其他视图
     if (typeof Tasks !== "undefined") Tasks.loadStatus();
   }, 5000);

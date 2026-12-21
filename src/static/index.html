@@ -15,6 +15,7 @@
       } catch (e) { /* 本地存储不可用时使用默认浅色 */ }
     })();
   </script>
+  <link rel="stylesheet" href="/static/css/explorer.css" />
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
@@ -51,6 +52,7 @@
     <symbol id="i-ellipsis" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.3" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-mail" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></symbol>
     <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M6.2 6.6a8 8 0 1 0 11.6 0"/></symbol>
   </defs>
 </svg>
 
@@ -80,6 +82,7 @@
     <nav aria-label="主导航">
       <span class="nav-group-label">工作台</span>
       <button type="button" class="nav-item" data-view="today" id="nav-today"><svg class="icon" aria-hidden="true"><use href="#i-sun"/></svg>今日精选</button>
+      <button type="button" class="nav-item" data-view="explorer" id="nav-explorer"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>文献探索</button>
       <button type="button" class="nav-item" data-view="database" id="nav-database"><svg class="icon" aria-hidden="true"><use href="#i-books"/></svg>文献库</button>
       <button type="button" class="nav-item" data-view="reading" id="nav-reading"><svg class="icon" aria-hidden="true"><use href="#i-bookmark"/></svg>阅读清单</button>
       <button type="button" class="nav-item" data-view="topics" id="nav-topics"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>研究专题</button>
@@ -90,6 +93,8 @@
       <button type="button" class="nav-item" data-view="subscriptions" id="nav-subscriptions"><svg class="icon" aria-hidden="true"><use href="#i-rss"/></svg>订阅管理</button>
       <button type="button" class="nav-item" data-view="tasks" id="nav-tasks"><svg class="icon" aria-hidden="true"><use href="#i-bolt"/></svg>运行任务</button>
       <button type="button" class="nav-item" data-view="settings" id="nav-settings"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg>设置</button>
+      <span class="nav-group-label">服务进程</span>
+      <button type="button" class="nav-item nav-danger" id="nav-shutdown" onclick="App.shutdownServer()" title="结束当前 Daily Paper Digest 网页服务进程"><svg class="icon" aria-hidden="true"><use href="#i-power"/></svg>停止服务</button>
     </nav>
     <div class="sidebar-foot">
       <span class="foot-brand">本地工作台</span>
@@ -100,6 +105,9 @@
   </aside>
 
   <main>
+    <!-- ══ 文献探索 ══ -->
+    <section class="view" id="view-explorer" hidden></section>
+
     <!-- ══ 今日精选 ══ -->
     <section class="view" id="view-today" hidden>
       <div class="view-head">
@@ -112,6 +120,7 @@
         </div>
       </div>
 
+      <section id="xp-today" class="xp-box" hidden></section>
       <div class="today-overview card" id="todayOverview"></div>
       <div id="todayError" class="error-state" hidden></div>
 
@@ -505,6 +514,16 @@
         <span class="spacer"></span>
         <button class="link-btn" onclick="Settings.discard()">放弃更改</button>
       </div>
+      <div class="card">
+        <h3>服务进程</h3>
+        <p class="small muted" style="margin-top:0;">
+          结束当前 Daily Paper Digest 网页服务进程。停止后当前页面将断开连接，需要重新执行启动命令才能再次访问。
+        </p>
+        <div class="row">
+          <button type="button" class="danger" id="settingsShutdownBtn" onclick="App.shutdownServer()">⏻ 停止服务进程</button>
+          <span id="shutdownMsg" class="small"></span>
+        </div>
+      </div>
     </section>
   </main>
 </div>
@@ -530,6 +549,7 @@
 <script src="/static/js/reports.js"></script>
 <script src="/static/js/tasks.js"></script>
 <script src="/static/js/settings.js"></script>
+<script src="/static/js/explorer.js"></script>
 <script src="/static/js/app.js"></script>
 </body>
 </html>

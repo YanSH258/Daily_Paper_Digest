@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from core.analyzer import LLMAnalyzer
 from core.db import Database
+from core.explorer import Explorer
 from core.batch_tasks import BatchTaskRunner, BatchTaskError, article_ids, task_view
 from processing import task_status_and_error
 from core.fetcher import JournalFetcher, detect_publisher_from_url
@@ -303,6 +304,10 @@ class WebContext:
         web_cfg = self.config.get("web", {})
         self.api_token = os.environ.get("WEB_API_TOKEN") or web_cfg.get("api_token")
         self.enable_scheduler = bool(web_cfg.get("enable_scheduler", False))
+        self.explorer = Explorer(self)
+        # Request threads open their own SQLite connections.
+        if str(self.db.db_path) != ":memory:":
+            self.db.close()
 
     def connect_db(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path))
@@ -1451,7 +1456,7 @@ def _db_summary(ctx: WebContext) -> dict[str, Any]:
 
 # ── 期刊订阅管理 ──────────────────────────────────────────────
 
-def _read_json_body(handler: "Handler") -> dict[str, Any]:
+def _read_json_body(handler: "Handler", max_bytes: int = MAX_JSON_BODY_BYTES) -> dict[str, Any]:
     raw_length = handler.headers.get("Content-Length", "0")
     try:
         length = int(raw_length)
@@ -1459,7 +1464,7 @@ def _read_json_body(handler: "Handler") -> dict[str, Any]:
         raise RequestBodyError("Content-Length 无效") from None
     if length < 0:
         raise RequestBodyError("Content-Length 无效")
-    if length > MAX_JSON_BODY_BYTES:
+    if length > max_bytes:
         raise RequestBodyError("请求体过大", status=413)
     body = handler.rfile.read(length) if length > 0 else b"{}"
     if not body.strip():
@@ -2248,8 +2253,19 @@ def _digest_view(ctx: WebContext, date_str: str = "", dry_run: bool = True) -> d
     }
 
 
+_SHUTDOWN_LOCK = threading.Lock()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "DailyPaperWeb/0.1"
+
+    def finish(self) -> None:
+        try:
+            super().finish()
+        finally:
+            db = getattr(getattr(self.server, "context", None), "db", None)
+            if isinstance(db, Database) and str(db.db_path) != ":memory:":
+                db.close()
 
     @property
     def ctx(self) -> WebContext:
@@ -2431,6 +2447,17 @@ class Handler(BaseHTTPRequestHandler):
                     "required": bool(self.ctx.api_token),
                     "protect_read": bool((self.ctx.config.get("web") or {}).get("protect_read")),
                 })
+                return
+
+            if path == "/api/explore":
+                try:
+                    if "highlights" in query:
+                        self._json_response(self.ctx.explorer.highlights(query["highlights"][0]))
+                        return
+                    self._json_response(self.ctx.explorer.read(
+                        int(query.get("id", ["0"])[0]), int(query.get("version", ["0"])[0])))
+                except ValueError as exc:
+                    self._json_response({"error": str(exc)}, code=400)
                 return
 
             if path == "/" or path == "/dashboard":
@@ -2729,6 +2756,23 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path != "/api/auth/token" and not self._require_writable():
                 return
+            if path == "/api/explore":
+                if not self._require_token():
+                    return
+                if self.headers.get_content_type() != "application/json":
+                    self._json_response({"error": "需要 JSON 请求"}, code=415)
+                    return
+                data = _read_json_body(self, 21 * 1024 * 1024)
+                try:
+                    self._json_response(self.ctx.explorer.post(data))
+                except (ValueError, RuntimeError) as exc:
+                    self._json_response({"error": str(exc)}, code=400)
+                except (TypeError, OverflowError):
+                    self._json_response({"error": "参数格式错误"}, code=400)
+                except Exception as exc:
+                    logger.error("探索操作失败 (%s)", type(exc).__name__)
+                    self._json_response({"error": "探索操作失败，请刷新后重试"}, code=500)
+                return
             # 公开：新浏览器连接已有 Token（校验 body 中的 token 是否匹配服务端）
             if path == "/api/auth/token":
                 data = _read_json_body(self) or {}
@@ -2741,6 +2785,49 @@ class Handler(BaseHTTPRequestHandler):
                     self._json_response({"ok": True, "required": True, "matched": True})
                     return
                 self._json_response({"ok": False, "required": True, "error": "Token 不匹配"}, code=401)
+                return
+
+            if path == "/api/server/shutdown":
+                if not self._require_token():
+                    return
+                data = _read_json_body(self) or {}
+                try:
+                    confirmed = parse_json_bool(data, "confirm", default=False)
+                except RequestBodyError as exc:
+                    self._json_response({"error": str(exc)}, code=exc.status)
+                    return
+                if not confirmed:
+                    self._json_response({"error": "请先确认再停止服务"}, code=400)
+                    return
+                srv = self.server
+                ctx = self.ctx
+                self._json_response({
+                    "ok": True,
+                    "stopping": True,
+                    "message": "服务正在停止，进程即将退出",
+                })
+                try:
+                    self.wfile.flush()
+                except Exception:
+                    pass
+                with _SHUTDOWN_LOCK:
+                    should_stop = not getattr(srv, "_shutdown_requested", False)
+                    srv._shutdown_requested = True  # type: ignore[attr-defined]
+                if should_stop:
+                    def _graceful_stop() -> None:
+                        time.sleep(0.15)
+                        logger.info("收到网页端停止服务请求，正在优雅退出...")
+                        try:
+                            explorer = getattr(ctx, "explorer", None)
+                            if explorer is not None and getattr(explorer, "stopped", None) is not None:
+                                explorer.stopped.set()
+                            runner = getattr(ctx, "runner", None)
+                            if runner is not None and hasattr(runner, "stop_scheduler"):
+                                runner.stop_scheduler()
+                        finally:
+                            srv.shutdown()
+
+                    threading.Thread(target=_graceful_stop, daemon=True, name="web-shutdown").start()
                 return
 
             if path == "/api/batch-tasks" or (path.startswith("/api/batch-tasks/") and path.endswith("/retry")):
@@ -3344,7 +3431,9 @@ def run_web_server(config_path: str = "config/config.yaml", host: str = "127.0.0
     validate_bind_host(host, ctx.api_token)
 
     server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
     server.context = ctx  # type: ignore[attr-defined]
+    threading.Thread(target=ctx.explorer.schedule, daemon=True).start()
 
     web_cfg = ctx.config.get("web", {})
     if ctx.enable_scheduler:
@@ -3364,6 +3453,10 @@ def run_web_server(config_path: str = "config/config.yaml", host: str = "127.0.0
     except KeyboardInterrupt:
         logger.info("收到中断信号，正在退出...")
     finally:
+        ctx.runner.stop_scheduler()
+        ctx.explorer.stopped.set()
+        if str(ctx.db.db_path) != ":memory:":
+            ctx.db.close()
         server.server_close()
 
 

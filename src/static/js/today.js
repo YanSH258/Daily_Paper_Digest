@@ -13,6 +13,35 @@ const Today = {
     document.getElementById("todayDate").value = local;
   },
 
+  // 探索追踪新增：按请求的日期单独加载；切换日期后丢弃过期响应
+  loadHighlights(date) {
+    const box = document.getElementById("xp-today");
+    if (!box) return;
+    box.hidden = true;
+    box.dataset.day = date;
+    API.get("/api/explore?highlights=" + encodeURIComponent(date))
+      .then(({ items }) => {
+        if (box.dataset.day !== date || !items || !items.length) return;
+        const heading = document.createElement("h3");
+        heading.textContent = `追踪新增 · ${date}`;
+        box.replaceChildren(heading);
+        for (const hit of items) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "xp-text";
+          btn.textContent = `${hit.name || "探索"} · ${Number(hit.score || 0).toFixed(1)} 分 · ${hit.title}`;
+          btn.addEventListener("click", () => Explorer.showHit(hit));
+          box.append(btn, document.createElement("br"));
+        }
+        box.hidden = false;
+      })
+      .catch(() => {
+        if (box.dataset.day !== date) return;
+        box.textContent = "暂时无法加载追踪结果";
+        box.hidden = false;
+      });
+  },
+
   async load() {
     const errEl = document.getElementById("todayError");
     errEl.hidden = true;
@@ -22,6 +51,7 @@ const Today = {
     this.expanded.clear();
     this.renderLoading();
     let data = null;
+    this.loadHighlights(requested);
     try {
       data = await API.get("/api/today?date=" + encodeURIComponent(date));
       // 跨天/当天未运行时今天为空：自动回退到最近一个有精选的日期（最多回看 7 天）

@@ -110,6 +110,20 @@
   font-size: 10.5px;
   line-height: 1.6;
 }
+.nav-item.nav-danger { color: var(--red); }
+.nav-item.nav-danger .icon { color: var(--red); }
+.nav-item.nav-danger:hover { background: var(--red-soft); color: var(--red); }
+
+.server-stopped-banner {
+  margin-bottom: 18px;
+  padding: 14px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--red-soft);
+  color: var(--red);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
 
 .sidebar-foot {
   display: flex;
