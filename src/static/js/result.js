@@ -19,19 +19,29 @@ const Result = {
     try {
       this.item = await API.get("/api/results/" + this.id);
       document.getElementById("content").innerHTML = MarkdownLite.render(this.item.content || "");
+      const copyBtn = document.getElementById("copyBtn");
+      if (copyBtn) copyBtn.disabled = false;
       const kindLabel = this.item.kind === "related" ? "Related Work 草稿" : "多论文对比";
       document.title = `${kindLabel} · Daily Paper Digest`;
       document.getElementById("meta").textContent =
         `${kindLabel} · ${this.item.model || ""} · ${this.item.created_at || ""}`;
     } catch (e) {
-      document.getElementById("content").innerHTML = `<span style="color:var(--red)">加载失败: ${API.esc(e.message)}</span>`;
+      const copyBtn = document.getElementById("copyBtn");
+      if (copyBtn) copyBtn.disabled = true;
+      document.getElementById("content").innerHTML = `
+        <div class="error-state">
+          <strong>结果加载失败</strong>
+          <span>${API.esc(e.message)}</span>
+          <a class="btn secondary" href="/">返回控制台</a>
+        </div>`;
     }
   },
 
   async copyMd() {
     try {
       await navigator.clipboard.writeText(this.item.content || "");
-      alert("Markdown 已复制");
+      if (typeof UI !== "undefined") UI.toast("Markdown 已复制", "success");
+      else alert("Markdown 已复制");
     } catch (e) {
       const blob = new Blob([this.item.content || ""], { type: "text/plain;charset=utf-8" });
       const a = document.createElement("a");

@@ -1681,6 +1681,21 @@ def _llm_credential_check(provider: str, base_url: str, api_key: str) -> Optiona
     return None
 
 
+def _llm_key_info(data: dict[str, Any], provider_cfg: dict[str, Any]) -> tuple[str, str, str]:
+    """(api_key, 掩码, 来源)：表单填了 Key 用表单的（form），否则回退已保存配置（saved）。
+
+    掩码与来源随响应回传：浏览器自动填充可能把旧 Key 回填进表单，用户需要看清
+    这次测试 / 探测用的到底是输入框里的 Key 还是已保存的 Key。
+    """
+    form_key = str(data.get("api_key") or "").strip()
+    api_key = form_key or str(provider_cfg.get("api_key") or "").strip()
+    return api_key, _mask_secret(api_key), ("form" if form_key else "saved")
+
+
+def _llm_key_note(key_masked: str, key_source: str) -> str:
+    return f"{'输入框里的' if key_source == 'form' else '已保存的'} Key {key_masked or '****'}"
+
+
 def _test_llm(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any], int]:
     """测试 LLM API 可用性。
 
@@ -1695,7 +1710,8 @@ def _test_llm(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any], in
 
     base_url = str(data.get("base_url") or "").strip() or str(provider_cfg.get("base_url") or "").strip()
     model = str(data.get("model") or "").strip() or str(provider_cfg.get("model") or "").strip()
-    api_key = str(data.get("api_key") or "").strip() or str(provider_cfg.get("api_key") or "").strip()
+    api_key, key_masked, key_source = _llm_key_info(data, provider_cfg)
+    key_info = {"api_key_masked": key_masked, "api_key_source": key_source}
 
     missing = [
         label for label, val in
@@ -1721,17 +1737,22 @@ def _test_llm(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any], in
             temperature=0,
         )
     except _openai.AuthenticationError as e:
-        return {"ok": False, "error": f"认证失败：API key 无效或账户余额不足（{e}）"}, 200
+        logger.warning("LLM 连接测试认证失败: provider=%s %s", provider,
+                       _llm_key_note(key_masked, key_source))
+        return {"ok": False, **key_info,
+                "error": (f"认证失败：{_llm_key_note(key_masked, key_source)} 被接口拒绝，"
+                          f"Key 无效、已停用/过期或账户余额不足（{e}）")}, 200
     except _openai.RateLimitError as e:
-        return {"ok": False, "error": f"速率限制/配额不足（{e}）"}, 200
+        return {"ok": False, **key_info, "error": f"速率限制/配额不足（{e}）"}, 200
     except _openai.NotFoundError as e:
-        return {"ok": False, "error": f"接口地址或模型名不存在（{e}）"}, 200
+        return {"ok": False, **key_info, "error": f"接口地址或模型名不存在（{e}）"}, 200
     except _openai.APITimeoutError as e:
-        return {"ok": False, "error": f"请求超时（25s）：{e}"}, 200
+        return {"ok": False, **key_info, "error": f"请求超时（25s）：{e}"}, 200
     except _openai.APIStatusError as e:
-        return {"ok": False, "error": f"API 返回错误 HTTP {getattr(e, 'status_code', '?')}：{e}"}, 200
+        return {"ok": False, **key_info,
+                "error": f"API 返回错误 HTTP {getattr(e, 'status_code', '?')}：{e}"}, 200
     except Exception as e:  # noqa: BLE001 - 连通性测试需要把任何失败反馈给前端
-        return {"ok": False, "error": f"连接失败：{type(e).__name__}: {e}"}, 200
+        return {"ok": False, **key_info, "error": f"连接失败：{type(e).__name__}: {e}"}, 200
 
     latency_ms = int((time.monotonic() - started) * 1000)
     reply = ""
@@ -1744,6 +1765,7 @@ def _test_llm(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any], in
         "base_url": base_url,
         "provider": provider,
         "reply": reply,
+        **key_info,
     }, 200
 
 
@@ -1761,7 +1783,8 @@ def _llm_models(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any], 
         provider_cfg = {}
 
     base_url = str(data.get("base_url") or "").strip() or str(provider_cfg.get("base_url") or "").strip()
-    api_key = str(data.get("api_key") or "").strip() or str(provider_cfg.get("api_key") or "").strip()
+    api_key, key_masked, key_source = _llm_key_info(data, provider_cfg)
+    key_info = {"api_key_masked": key_masked, "api_key_source": key_source}
 
     missing = [
         label for label, val in
@@ -1781,17 +1804,22 @@ def _llm_models(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any], 
     try:
         resp = client.models.list()
     except _openai.AuthenticationError as e:
-        return {"ok": False, "error": f"认证失败：API key 无效或账户余额不足（{e}）"}, 200
+        logger.warning("LLM 模型列表探测认证失败: provider=%s %s", provider,
+                       _llm_key_note(key_masked, key_source))
+        return {"ok": False, **key_info,
+                "error": (f"认证失败：{_llm_key_note(key_masked, key_source)} 被接口拒绝，"
+                          f"Key 无效、已停用/过期或账户余额不足（{e}）")}, 200
     except _openai.RateLimitError as e:
-        return {"ok": False, "error": f"速率限制/配额不足（{e}）"}, 200
+        return {"ok": False, **key_info, "error": f"速率限制/配额不足（{e}）"}, 200
     except _openai.APITimeoutError as e:
-        return {"ok": False, "error": f"请求超时（25s）：{e}"}, 200
+        return {"ok": False, **key_info, "error": f"请求超时（25s）：{e}"}, 200
     except _openai.APIStatusError as e:
         status_code = getattr(e, "status_code", "?")
         hint = "该端点不支持模型列表接口" if status_code in (404, 405) else ""
-        return {"ok": False, "error": f"API 返回错误 HTTP {status_code}：{e}{'；' + hint if hint else ''}"}, 200
+        return {"ok": False, **key_info,
+                "error": f"API 返回错误 HTTP {status_code}：{e}{'；' + hint if hint else ''}"}, 200
     except Exception as e:  # noqa: BLE001 - 列表探测需要把任何失败反馈给前端
-        return {"ok": False, "error": f"获取失败：{type(e).__name__}: {e}"}, 200
+        return {"ok": False, **key_info, "error": f"获取失败：{type(e).__name__}: {e}"}, 200
 
     models = sorted({
         str(m.id) for m in (getattr(resp, "data", None) or [])
@@ -1803,6 +1831,7 @@ def _llm_models(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any], 
         "count": len(models),
         "base_url": base_url,
         "provider": provider,
+        **key_info,
     }, 200
 
 

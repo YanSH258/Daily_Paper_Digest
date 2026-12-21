@@ -137,6 +137,26 @@ const API = {
     }[ch]));
   },
 
+  /** 行内 SVG 图标（sprite 定义在页面模板中） */
+  icon(name, cls = "") {
+    return `<svg class="icon${cls ? " " + cls : ""}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+  },
+
+  /** 只允许 http/https 外链，避免 javascript: 等协议进入 href */
+  safeUrl(url) {
+    try {
+      const u = new URL(String(url || ""), location.origin);
+      return u.protocol === "http:" || u.protocol === "https:" ? u.href : "";
+    } catch (e) {
+      return "";
+    }
+  },
+
+  scoreClass(score) {
+    const n = Number(score || 0);
+    return n >= 8 ? "high" : n >= 6 ? "mid" : "low";
+  },
+
   casZoneLabel(zone) {
     const value = Number(zone);
     return Number.isInteger(value) && value >= 1 && value <= 4 ? `${value}区` : "";

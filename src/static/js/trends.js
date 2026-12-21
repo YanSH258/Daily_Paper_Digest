@@ -19,7 +19,11 @@ const Trends = {
         label: r.status, value: r.count, sub: "",
       })));
     } catch (e) {
-      document.getElementById("trendMonthly").innerHTML = `<div class="err">${API.esc(e.message)}</div>`;
+      const html = `<div class="error-state">${API.icon ? API.icon("alert") : ""}<strong>趋势数据加载失败</strong><span>${API.esc(e.message)}</span><button class="secondary small-btn" onclick="Trends.load()">重试</button></div>`;
+      for (const id of ["trendMonthly", "trendJournals", "trendVia", "trendRead"]) {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = html;
+      }
     }
   },
 
@@ -27,15 +31,17 @@ const Trends = {
     const el = document.getElementById("trendMonthly");
     if (!rows.length) { el.innerHTML = '<div class="empty-state">暂无数据。</div>'; return; }
     const max = Math.max(...rows.map((r) => r.total)) || 1;
-    rows.reverse();
-    el.innerHTML = rows.map((r) => `
-      <div class="trend-row">
-        <span class="trend-label mono">${API.esc(r.month)}</span>
-        <div class="trend-track">
-          <div class="trend-fill" style="width:${Math.round(r.total / max * 100)}%;"></div>
-          <div class="trend-fill accent" style="width:${Math.round((r.model_relevant || 0) / max * 100)}%;"></div>
+    el.innerHTML = rows.slice().reverse().map((r) => `
+      <div class="trend-item">
+        <div class="trend-row">
+          <span class="trend-label mono">${API.esc(r.month)}</span>
+          <div class="trend-track">
+            <div class="trend-fill" style="width:${Math.round(r.total / max * 100)}%;"></div>
+            <div class="trend-fill accent" style="width:${Math.round((r.model_relevant || 0) / max * 100)}%;"></div>
+          </div>
+          <span class="trend-value">${r.total} 篇</span>
         </div>
-        <span class="small muted">${r.total} 篇 · 模型相关 ${r.model_relevant || 0}/${r.model_scored || 0} · 手动 ${r.manual_scored || 0} · 来源未标记 ${r.unknown_scored || 0}</span>
+        <div class="trend-sub">模型相关 ${r.model_relevant || 0}/${r.model_scored || 0} · 手动 ${r.manual_scored || 0} · 来源未标记 ${r.unknown_scored || 0}</div>
       </div>`).join("");
   },
 
@@ -44,10 +50,13 @@ const Trends = {
     if (!items.length) { el.innerHTML = '<div class="empty-state">暂无数据。</div>'; return; }
     const max = Math.max(...items.map((i) => i.value)) || 1;
     el.innerHTML = items.map((i) => `
-      <div class="trend-row">
-        <span class="trend-label">${API.esc(i.label)}</span>
-        <div class="trend-track"><div class="trend-fill" style="width:${Math.round(i.value / max * 100)}%;"></div></div>
-        <span class="small muted">${i.value}${i.sub ? " · " + API.esc(i.sub) : ""}</span>
+      <div class="trend-item">
+        <div class="trend-row">
+          <span class="trend-label" title="${API.esc(i.label)}">${API.esc(i.label)}</span>
+          <div class="trend-track"><div class="trend-fill" style="width:${Math.round(i.value / max * 100)}%;"></div></div>
+          <span class="trend-value">${i.value}</span>
+        </div>
+        ${i.sub ? `<div class="trend-sub">${API.esc(i.sub)}</div>` : ""}
       </div>`).join("");
   },
 };

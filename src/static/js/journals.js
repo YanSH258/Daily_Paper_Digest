@@ -8,9 +8,10 @@ const Journals = {
   },
 
   async load() {
+    const tbody = document.querySelector("#journalTable tbody");
+    tbody.innerHTML = '<tr><td colspan="8" class="small muted">加载中…</td></tr>';
     try {
       const data = await API.get("/api/journals");
-      const tbody = document.querySelector("#journalTable tbody");
       tbody.innerHTML = "";
       for (const j of data.items) {
         const tr = document.createElement("tr");
@@ -24,8 +25,8 @@ const Journals = {
             : '<span class="small muted">-</span>');
         tr.innerHTML = `
           <td class="mono">${API.esc(j.id)}</td>
-          <td>${API.esc(j.name || "未命名")}</td>
-          <td class="mono" style="max-width:320px; word-break:break-all;">${API.esc(j.rss)}</td>
+          <td class="cell-name"><span class="cell-ellipsis" title="${API.esc(j.name || "未命名")}">${API.esc(j.name || "未命名")}</span></td>
+          <td class="mono rss-url"><span class="rss-text" title="${API.esc(j.rss)}">${API.esc(j.rss)}</span></td>
           <td>${API.esc(j.publisher || "自动")}</td>
           <td>${j.source === "config" ? '<span class="badge muted">内置迁移</span>' : '<span class="badge blue">自建</span>'}</td>
           <td>${fetchInfo}</td>
@@ -41,6 +42,7 @@ const Journals = {
         tbody.innerHTML = '<tr><td colspan="8" class="small">暂无订阅，在上方添加或批量导入。</td></tr>';
       }
     } catch (e) {
+      tbody.innerHTML = `<tr><td colspan="8" class="err">订阅列表获取失败：${API.esc(e.message)}</td></tr>`;
       this.msg("订阅列表获取失败: " + API.esc(e.message), false);
     }
   },
@@ -91,14 +93,22 @@ const Journals = {
     try {
       await API.post(`/api/journals/${id}/toggle`, {});
       await this.load();
+      UI.toast("订阅状态已更新", "success");
     } catch (e) { this.msg("操作失败: " + API.esc(e.message), false); }
   },
 
   async remove(id) {
-    if (!confirm("确定删除该订阅吗？")) return;
+    const ok = await UI.confirm({
+      title: "删除该订阅？",
+      message: "删除后不再参与每日抓取，已入库文献不受影响。",
+      confirmText: "删除",
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await API.del("/api/journals/" + id);
       await this.load();
+      UI.toast("订阅已删除", "success");
     } catch (e) { this.msg("删除失败: " + API.esc(e.message), false); }
   },
 

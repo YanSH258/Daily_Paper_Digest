@@ -1,8 +1,10 @@
-/* today.js - 今日精选：按评分分桶（优先阅读 / 值得关注 / 快速浏览） */
+/* today.js - 今日精选：按评分分桶（优先阅读 / 值得关注 / 快速浏览 / 待核验） */
 "use strict";
 
 const Today = {
   data: null,
+  expanded: new Set(),
+  fallback: "",
 
   init() {
     // 使用本地日期（toISOString 是 UTC，跨午夜时会与库中 localtime 日期错位一天）
@@ -14,7 +16,11 @@ const Today = {
   async load() {
     const errEl = document.getElementById("todayError");
     errEl.hidden = true;
-    let date = document.getElementById("todayDate").value;
+    const requested = document.getElementById("todayDate").value;
+    let date = requested;
+    this.fallback = "";
+    this.expanded.clear();
+    this.renderLoading();
     let data = null;
     try {
       data = await API.get("/api/today?date=" + encodeURIComponent(date));
@@ -27,6 +33,7 @@ const Today = {
           data = await API.get("/api/today?date=" + encodeURIComponent(cand));
           if ((data.total || 0) > 0) {
             date = cand;
+            this.fallback = requested;
             document.getElementById("todayDate").value = cand;
           }
         }
@@ -34,8 +41,33 @@ const Today = {
       this.data = data;
       this.render();
     } catch (e) {
-      errEl.textContent = "今日数据加载失败: " + e.message;
+      errEl.innerHTML =
+        `${API.icon ? API.icon("alert") : ""}<strong>今日数据加载失败</strong><span>${API.esc(e.message)}</span>` +
+        `<button class="secondary small-btn" onclick="Today.load()">重试</button>`;
       errEl.hidden = false;
+      document.getElementById("todayOverview").innerHTML = "";
+      for (const id of ["todayTop", "todayNotable", "todayBrowse", "todayProcessing"]) {
+        document.getElementById(id).innerHTML = "";
+      }
+      for (const id of ["todayTopWrap", "todayNotableWrap", "todayBrowseWrap", "todayProcessingWrap"]) {
+        document.getElementById(id).hidden = true;
+      }
+    }
+  },
+
+  renderLoading() {
+    const skeleton = (h) => `<div class="skeleton" style="height:${h}px;border-radius:12px;"></div>`;
+    document.getElementById("todayOverview").innerHTML =
+      `<div style="display:flex;gap:22px;align-items:center;width:100%;">${skeleton(54)}<div style="flex:1">${skeleton(30)}</div></div>`;
+    document.getElementById("todayTop").innerHTML = Array.from({ length: 6 }).map(() =>
+      `<div class="today-card" style="gap:10px;">${skeleton(18)}${skeleton(12)}${skeleton(12)}${skeleton(42)}${skeleton(16)}</div>`
+    ).join("");
+    for (const id of ["todayTopWrap", "todayNotableWrap", "todayBrowseWrap", "todayProcessingWrap"]) {
+      document.getElementById(id).hidden = true;
+    }
+    document.getElementById("todayTopWrap").hidden = false;
+    for (const id of ["todayNotable", "todayBrowse", "todayProcessing"]) {
+      document.getElementById(id).innerHTML = "";
     }
   },
 
@@ -52,14 +84,23 @@ const Today = {
     return s ? `<span class="status-chip ${s[1]}">${s[0]}</span>` : "";
   },
 
+  readAction(a) {
+    if (a.read_status === "queued") return { label: "已加入待读", disabled: true };
+    if (a.read_status === "reading") return { label: "在读", disabled: true };
+    if (a.read_status === "read") return { label: "已读", disabled: true };
+    return { label: "加入清单", disabled: false };
+  },
+
   async queueAdd(id, btn) {
     try {
       await API.post(`/api/articles/${id}/status`, { read_status: "queued" });
-      if (btn) { btn.textContent = "✓ 已加入清单"; btn.disabled = true; }
+      if (btn) { btn.textContent = "已加入待读"; btn.disabled = true; }
       const item = this.findItem(id);
       if (item) item.read_status = "queued";
+      if (typeof UI !== "undefined") UI.toast("已加入待读清单", "success");
     } catch (e) {
-      alert("加入清单失败: " + e.message);
+      if (typeof UI !== "undefined") UI.toast("加入清单失败：" + e.message, "error");
+      else alert("加入清单失败: " + e.message);
     }
   },
 
@@ -72,85 +113,156 @@ const Today = {
     return null;
   },
 
+  setCount(id, value) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = value ? String(value) : "";
+  },
+
   render() {
     const d = this.data;
     document.getElementById("todayTitle").textContent = `今日精选 · ${d.date}`;
 
     const c = d.counts || {};
     const task = d.task || {};
+    const pending = Number(c.processing || 0) || (Number(c.queued || 0) + Number(c.failed || 0));
+    const notes = [];
+    if (this.fallback) notes.push(`今天还没有精选，已显示最近有内容的 ${d.date}。`);
+    if (c.quarantined) notes.push(`其中 ${c.quarantined} 篇已隔离（日期待核验，按设计不参与评分）`);
+
     document.getElementById("todayOverview").innerHTML = `
-      <div class="today-stat"><b>${d.total}</b><span>今日入库</span></div>
-      <div class="today-stat top"><b>${c.top || 0}</b><span>优先阅读</span></div>
-      <div class="today-stat"><b>${c.notable || 0}</b><span>值得关注</span></div>
-      <div class="today-stat"><b>${c.browse || 0}</b><span>快速浏览</span></div>
-      <div class="today-stat"><b>${(c.queued || 0) + (c.failed || 0)}</b><span>待评分/失败重试</span></div>
-      <div class="today-stat muted"><b>${task.running ? "运行中" : "空闲"}</b><span>任务状态</span></div>
+      <div class="today-overview-main">
+        <div class="today-hero"><b>${d.total}</b><span>今日入库</span></div>
+        <div class="today-metrics">
+          <div class="today-stat top"><b>${c.top || 0}</b><span>优先阅读</span></div>
+          <div class="today-stat"><b>${c.notable || 0}</b><span>值得关注</span></div>
+          <div class="today-stat"><b>${c.browse || 0}</b><span>快速浏览</span></div>
+          <div class="today-stat"><b>${pending}</b><span>待核验/待重试</span></div>
+        </div>
+        <div class="today-status"><span class="dot ${task.running ? "green" : ""}"></span>${task.running ? "任务运行中" : "任务空闲"}</div>
+      </div>
+      ${notes.length ? `<p class="today-note">${notes.map((n) => API.esc(n)).join(" ")}</p>` : ""}
     `;
-    if (c.quarantined) {
-      document.getElementById("todayOverview").innerHTML +=
-        `<p class="small muted" style="margin:-6px 0 0;">另有 ${c.quarantined} 篇已隔离（日期待核验 / 超出窗口），按设计不参与评分。</p>`;
-    }
 
-    this.renderBucket("todayTop", d.buckets.top, "card");
-    this.renderBucket("todayNotable", d.buckets.notable, "card");
-    this.renderBucket("todayBrowse", d.buckets.browse, "compact");
-    this.renderBucket("todayProcessing", d.processing, "compact");
+    this.setCount("todayTopCount", (d.buckets?.top || []).length);
+    this.setCount("todayNotableCount", (d.buckets?.notable || []).length);
+    this.setCount("todayBrowseCount", (d.buckets?.browse || []).length);
+    this.setCount("todayProcessingCount", c.processing || (d.processing || []).length);
 
-    document.getElementById("todayTopWrap").hidden = !d.buckets.top.length;
-    document.getElementById("todayNotableWrap").hidden = !d.buckets.notable.length;
-    document.getElementById("todayBrowseWrap").hidden = !d.buckets.browse.length;
-    document.getElementById("todayProcessingWrap").hidden = !d.processing.length;
+    this.renderBucket("todayTop", d.buckets?.top || [], "card", 0);
+    this.renderBucket("todayNotable", d.buckets?.notable || [], "card", 9);
+    this.renderBucket("todayBrowse", d.buckets?.browse || [], "compact", 12);
+    this.renderProcessing(d.processing || []);
+
+    document.getElementById("todayTopWrap").hidden = !(d.buckets?.top || []).length;
+    document.getElementById("todayNotableWrap").hidden = !(d.buckets?.notable || []).length;
+    document.getElementById("todayBrowseWrap").hidden = !(d.buckets?.browse || []).length;
+    document.getElementById("todayProcessingWrap").hidden = !(d.processing || []).length;
   },
 
-  renderBucket(elId, items, mode) {
+  renderBucket(elId, items, mode, limit) {
     const el = document.getElementById(elId);
+    if (!el) return;
     el.innerHTML = "";
     if (!items || !items.length) {
-      el.innerHTML = '<div class="empty-state small">本档今日没有文章。</div>';
+      el.innerHTML = '<div class="empty-state small">这一档今天没有文章。</div>';
       return;
     }
-    for (const a of items) {
-      const score = Number(a.relevance || 0);
-      if (mode === "card") {
-        const div = document.createElement("div");
-        div.className = "today-card";
-        div.innerHTML = `
-          <div class="today-card-head">
-            <div class="feed-card-score ${score >= 8 ? "high" : "mid"}">★ ${score.toFixed(1)}</div>
-            <div class="feed-card-meta">
-              <span class="journal-tag">${API.esc(a.journal || "未知期刊")}</span>
-              <span class="topic-tag">${API.esc(a.topic || "未分类")}</span>
-              ${this.statusChip(a)}
-            </div>
-            <button class="star-btn ${a.starred ? "on" : ""}" onclick="Detail.open(${a.id})" title="打开详情">→</button>
-          </div>
-          <div class="today-card-title"><a href="/article/${a.id}" target="_blank">${API.esc(API.cleanTitle(a.title || ""))}</a></div>
-          ${a.title_zh ? `<div class="title-zh">${API.esc(a.title_zh)}</div>` : ""}
-          ${a.relevance_reason ? `<div class="today-reason"><b>推荐理由：</b>${API.esc(a.relevance_reason)}</div>` : ""}
-          <div class="today-card-foot">
-            ${this.evidenceBadge(a)}
-            ${a.has_analysis ? '<a class="link-btn" onclick="Detail.open(' + a.id + ')">查看解读</a>' : ""}
-            <button class="secondary small-btn" onclick="Today.queueAdd(${a.id}, this)" ${a.read_status ? "disabled" : ""}>
-              ${a.read_status === "queued" ? "✓ 待读中" : a.read_status === "read" ? "✓ 已读" : "＋ 加入清单"}
-            </button>
-            ${a.url ? `<a class="ext-link" href="${API.esc(a.url)}" target="_blank" rel="noopener">原文 ↗</a>` : ""}
-          </div>
-        `;
-        el.appendChild(div);
-      } else {
-        const row = document.createElement("div");
-        row.className = "today-row";
-        const holdChip = a.hold_reason
-          ? `<span class="ev-badge ev-unknown">${API.esc(a.hold_reason)}</span>`
-          : this.evidenceBadge(a);
-        row.innerHTML = `
-          <span class="small muted">${score ? score.toFixed(1) : "—"}</span>
-          <a class="today-row-title" href="/article/${a.id}" target="_blank">${API.esc(API.cleanTitle(a.title || ""))}</a>
-          <span class="journal-tag">${API.esc(a.journal || "")}</span>
-          ${a.score_status === "failed" ? '<span class="ev-badge ev-unknown">评分失败·将重试</span>' : holdChip}
-        `;
-        el.appendChild(row);
-      }
+    const expanded = !limit || this.expanded.has(elId);
+    const shown = expanded ? items : items.slice(0, limit);
+    for (const a of shown) {
+      if (mode === "card") el.appendChild(this.renderCard(a));
+      else el.appendChild(this.renderRow(a));
+    }
+    if (!expanded && items.length > shown.length) {
+      const wrap = document.createElement("div");
+      wrap.className = "more-row";
+      const btn = document.createElement("button");
+      btn.className = "link-btn";
+      btn.textContent = `显示其余 ${items.length - shown.length} 篇`;
+      btn.onclick = () => { this.expanded.add(elId); this.render(); };
+      wrap.appendChild(btn);
+      el.appendChild(wrap);
+    }
+  },
+
+  renderCard(a) {
+    const score = Number(a.relevance || 0);
+    const cls = API.scoreClass ? API.scoreClass(score) : (score >= 8 ? "high" : score >= 6 ? "mid" : "low");
+    const action = this.readAction(a);
+    const url = API.safeUrl ? API.safeUrl(a.url) : "";
+    const icon = (name) => (API.icon ? API.icon(name, "icon-sm") : "");
+    const div = document.createElement("div");
+    div.className = "today-card";
+    div.innerHTML = `
+      <div class="today-card-head">
+        <span class="feed-card-score ${cls}" title="相关性评分 0–10">${score.toFixed(1)}</span>
+        <div class="feed-card-meta">
+          <span class="journal-tag">${API.esc(a.journal || "未知期刊")}</span>
+          <span class="topic-tag">${API.esc(a.topic || "未分类")}</span>
+          <span class="date-tag">${API.esc(a.pub_date || "")}</span>
+        </div>
+      </div>
+      <div class="today-card-title">
+        <a href="/article/${a.id}">${API.esc(API.cleanTitle(a.title_zh || a.title || ""))}</a>
+        ${a.title_zh ? `<div class="title-en">${API.esc(API.cleanTitle(a.title || ""))}</div>` : ""}
+      </div>
+      ${a.relevance_reason ? `<div class="today-reason"><b>推荐理由</b>　${API.esc(a.relevance_reason)}</div>` : ""}
+      <div class="today-card-foot">
+        ${this.statusChip(a)}
+        ${this.evidenceBadge(a)}
+        ${a.has_analysis ? `<button class="link-btn" onclick="Detail.open(${a.id})">查看解读</button>` : ""}
+        <button class="secondary small-btn" onclick="Today.queueAdd(${a.id}, this)" ${action.disabled ? "disabled" : ""}>${action.label}</button>
+        ${url ? `<a class="ext-link" href="${API.esc(url)}" target="_blank" rel="noopener">${icon("external")}原文</a>` : ""}
+      </div>
+    `;
+    return div;
+  },
+
+  renderRow(a) {
+    const score = Number(a.relevance || 0);
+    const row = document.createElement("div");
+    row.className = "today-row";
+    const holdChip = a.score_status === "failed"
+      ? '<span class="ev-badge ev-unknown">评分失败·将重试</span>'
+      : (a.hold_reason ? `<span class="ev-badge ev-unknown">${API.esc(a.hold_reason)}</span>` : this.evidenceBadge(a));
+    row.innerHTML = `
+      <span class="today-row-score">${score ? score.toFixed(1) : "—"}</span>
+      <a class="today-row-title" href="/article/${a.id}">${API.esc(API.cleanTitle(a.title || ""))}</a>
+      <span class="journal-tag">${API.esc(a.journal || "")}</span>
+      ${holdChip}
+    `;
+    return row;
+  },
+
+  renderProcessing(items) {
+    const el = document.getElementById("todayProcessing");
+    if (!el) return;
+    el.innerHTML = "";
+    if (!items.length) {
+      el.innerHTML = '<div class="empty-state small">没有待核验或待重试的文章。</div>';
+      return;
+    }
+    const limit = this.expanded.has("todayProcessing") ? items.length : 8;
+    for (const a of items.slice(0, limit)) el.appendChild(this.renderRow(a));
+    if (items.length > limit) {
+      const wrap = document.createElement("div");
+      wrap.className = "more-row";
+      const btn = document.createElement("button");
+      btn.className = "link-btn";
+      btn.textContent = `显示其余 ${items.length - limit} 篇`;
+      btn.onclick = () => {
+        this.expanded.add("todayProcessing");
+        this.renderProcessing(items);
+      };
+      wrap.appendChild(btn);
+      el.appendChild(wrap);
+    }
+    const total = Number(this.data?.counts?.processing || items.length);
+    if (total > items.length) {
+      const note = document.createElement("p");
+      note.className = "small muted processing-note";
+      note.textContent = `共 ${total} 篇待核验 / 待重试，列表显示前 ${items.length} 篇。`;
+      el.appendChild(note);
     }
   },
 };

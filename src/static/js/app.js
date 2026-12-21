@@ -1,8 +1,56 @@
-/* app.js - 视图路由、全局初始化、Token 管理 */
+/* app.js - 视图路由、全局初始化、主题与移动端导航 */
 "use strict";
 
 const App = {
   _cursor: 0,
+};
+
+const Theme = {
+  KEY: "dpd_theme",
+
+  current() {
+    return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  },
+
+  apply(theme) {
+    document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem(this.KEY, theme); } catch (e) { /* 本地存储不可用 */ }
+    this.syncButtons();
+  },
+
+  toggle() {
+    this.apply(this.current() === "dark" ? "light" : "dark");
+  },
+
+  syncButtons() {
+    const dark = this.current() === "dark";
+    for (const id of ["themeToggle", "themeToggleMobile"]) {
+      const btn = document.getElementById(id);
+      if (!btn) continue;
+      btn.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#i-${dark ? "sun" : "moon"}"/></svg>`;
+      btn.setAttribute("aria-label", dark ? "切换到浅色外观" : "切换到深色外观");
+      btn.setAttribute("title", dark ? "切换到浅色外观" : "切换到深色外观");
+    }
+  },
+
+  init() {
+    this.syncButtons();
+    document.getElementById("themeToggle")?.addEventListener("click", () => this.toggle());
+    document.getElementById("themeToggleMobile")?.addEventListener("click", () => this.toggle());
+  },
+};
+
+const VIEW_TITLES = {
+  today: "今日精选",
+  database: "文献库",
+  reading: "阅读清单",
+  topics: "研究专题",
+  trends: "趋势",
+  reports: "日报与周报",
+  tracking: "追踪",
+  subscriptions: "订阅管理",
+  tasks: "运行任务",
+  settings: "设置",
 };
 
 const VIEW_LOADERS = {
@@ -18,13 +66,28 @@ const VIEW_LOADERS = {
   settings: () => Settings.load(),
 };
 
+function setNavOpen(open) {
+  document.body.classList.toggle("nav-open", !!open);
+  const btn = document.getElementById("mobileNavToggle");
+  if (btn) {
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+    btn.setAttribute("aria-label", open ? "关闭导航" : "打开导航");
+  }
+}
+
 function showView(name) {
   document.querySelectorAll(".view").forEach((v) => { v.hidden = true; });
   const target = document.getElementById("view-" + name);
   if (target) target.hidden = false;
   document.querySelectorAll(".nav-item").forEach((n) => {
-    n.classList.toggle("active", n.dataset.view === name);
+    const active = n.dataset.view === name;
+    n.classList.toggle("active", active);
+    if (active) n.setAttribute("aria-current", "page");
+    else n.removeAttribute("aria-current");
   });
+  document.title = `${VIEW_TITLES[name] || "控制台"} · Daily Paper Digest`;
+  setNavOpen(false);
+  window.scrollTo(0, 0);
   const loader = VIEW_LOADERS[name];
   if (loader) loader();
 }
@@ -33,11 +96,27 @@ function init() {
   document.querySelectorAll(".nav-item").forEach((n) => {
     n.addEventListener("click", () => showView(n.dataset.view));
   });
+  document.getElementById("mobileNavToggle")?.addEventListener("click", () => {
+    setNavOpen(!document.body.classList.contains("nav-open"));
+  });
+  document.getElementById("sidebarOverlay")?.addEventListener("click", () => setNavOpen(false));
   document.getElementById("drawerOverlay").addEventListener("click", () => Detail.close());
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !document.getElementById("articleDrawer").hidden) Detail.close();
+    if (e.key !== "Escape") return;
+    if (document.body.classList.contains("nav-open")) {
+      setNavOpen(false);
+    } else if (!document.getElementById("articleDrawer").hidden) {
+      Detail.close();
+    }
+  });
+  // 点击页面其他位置时关闭“更多操作”菜单
+  document.addEventListener("click", (event) => {
+    document.querySelectorAll("details.more-menu[open]").forEach((menu) => {
+      if (!menu.contains(event.target)) menu.open = false;
+    });
   });
 
+  Theme.init();
   Library.init();
   Reading.init();
   Today.init();
@@ -77,7 +156,7 @@ function init() {
 
 function initShortcuts() {
   document.addEventListener("keydown", (e) => {
-    if (e.target.matches("input, textarea, select") || e.metaKey || e.ctrlKey) return;
+    if (e.target.closest("input, textarea, select, button, a, [contenteditable]") || e.metaKey || e.ctrlKey) return;
     if (document.getElementById("view-database").hidden) return;
     const cards = [...document.querySelectorAll("#articleCardContainer .article-feed-card, #articleTable tbody tr")];
     if (!cards.length) return;
@@ -92,28 +171,21 @@ function initShortcuts() {
     } else if (e.key === "q") {
       const el = cards[App._cursor];
       const id = el && (el.dataset.id || (el.querySelector("[data-id]") || {}).dataset?.id);
-      if (id) fetch(`/api/articles/${id}/status`, { method: "POST",
-        headers: API.headers(), body: JSON.stringify({ read_status: "queued" }) })
-        .then(() => { msgFlash("已加入待读清单"); });
+      if (id) {
+        fetch(`/api/articles/${id}/status`, { method: "POST",
+          headers: API.headers(), body: JSON.stringify({ read_status: "queued" }) })
+          .then((res) => {
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            UI.toast("已加入待读清单", "success");
+          })
+          .catch((err) => UI.toast("加入失败：" + err.message, "error"));
+      }
     } else if (e.key === "o") {
       const el = cards[App._cursor];
       const link = el && el.querySelector("a[href^='/article/']");
       if (link) window.open(link.getAttribute("href"), "_blank");
     }
   });
-}
-
-function msgFlash(text) {
-  const el = document.getElementById("toastBar") || (() => {
-    const d = document.createElement("div");
-    d.id = "toastBar";
-    d.className = "toast-bar";
-    document.body.appendChild(d);
-    return d;
-  })();
-  el.textContent = text;
-  el.classList.add("show");
-  setTimeout(() => el.classList.remove("show"), 1800);
 }
 
 document.addEventListener("DOMContentLoaded", init);

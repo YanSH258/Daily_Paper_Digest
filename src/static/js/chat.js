@@ -252,7 +252,7 @@ const Chat = {
         if (!acc) {
           // 错误不会落库为回答；提供重新生成入口
           mdEl.innerHTML = `
-            <span style="color:var(--red-fg);">${API.esc(msg)}</span>
+            <span style="color:var(--red);">${API.esc(msg)}</span>
             <div style="margin-top:6px;"><button class="secondary small-btn" onclick="Chat.retry()">重新生成</button></div>`;
         }
         this.setBusy(false);
@@ -272,12 +272,18 @@ const Chat = {
   },
 
   async clear() {
-    if (!confirm("确定清空这篇文献的对话记录吗？")) return;
+    const ok = await UI.confirm({
+      title: "清空对话记录？",
+      message: "这篇文献的问答记录会被删除，无法恢复。",
+      confirmText: "清空",
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await API.del(`/api/articles/${this.articleId}/chat`);
       this.loadHistory();
     } catch (e) {
-      alert("清空失败: " + e.message);
+      UI.toast("清空失败：" + e.message, "error");
     }
   },
 };

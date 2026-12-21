@@ -4,39 +4,41 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>研究结果 · Daily Paper Digest</title>
-  <style>
-    :root { --bg:#f7f8fa; --card:#fff; --ink:#2c3e50; --muted:#7a8699; --line:#e4e8ee; --accent:#2f6fed; --red:#c0392b; }
-    * { box-sizing:border-box; margin:0; padding:0; }
-    body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-           background:var(--bg); color:var(--ink); line-height:1.7; }
-    body.dark { --bg:#1a1f27; --card:#232a35; --ink:#d7dde6; --muted:#8b96a5; --line:#333d4d; }
-    .wrap { max-width: 980px; margin: 0 auto; padding: 24px; }
-    .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 22px 24px; margin-bottom: 16px; }
-    .md h2 { margin: 14px 0 8px; font-size: 1.1em; }
-    .md table { border-collapse: collapse; margin: 12px 0; font-size: 0.88em; width: 100%; }
-    .md th, .md td { border: 1px solid var(--line); padding: 6px 10px; }
-    .md th { background: rgba(47,111,237,.08); }
-    .md pre { background: rgba(127,127,127,.08); padding: 10px 12px; border-radius: 8px; overflow: auto; }
-    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom: 12px; }
-    button { font:inherit; cursor:pointer; border:1px solid var(--line); background:var(--card);
-             color:var(--ink); border-radius:6px; padding:6px 12px; }
-    button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
-    a { color: var(--accent); }
-    .small { font-size: 0.84em; }
-    .muted { color: var(--muted); }
-  </style>
+  <link rel="stylesheet" href="/static/css/tokens.css" />
+  <link rel="stylesheet" href="/static/css/result.css" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("dpd_theme");
+        var theme = saved || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.dataset.theme = theme;
+      } catch (e) { /* 本地存储不可用时使用默认浅色 */ }
+    })();
+  </script>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="M19 12H5M11 18l-6-6 6-6"/></symbol>
+  </defs>
+</svg>
 <div class="wrap">
-  <div class="row" style="justify-content:space-between;">
-    <a href="/" class="small">← 返回控制台</a>
-    <div class="row" style="margin:0;">
-      <span class="small muted" id="meta"></span>
-      <button class="primary" onclick="Result.copyMd()">复制 Markdown</button>
+  <div class="topbar">
+    <a class="back" href="/">
+      <svg class="icon" aria-hidden="true"><use href="#i-arrow-left"/></svg>返回控制台
+    </a>
+    <div class="topbar-actions">
+      <span class="meta" id="meta"></span>
+      <button class="secondary" id="copyBtn" onclick="Result.copyMd()" disabled>复制 Markdown</button>
     </div>
   </div>
-  <div class="card"><div class="md" id="content">加载中...</div></div>
+  <div class="card">
+    <div class="md" id="content">
+      <div class="loading-state"><span class="spinner"></span>加载中…</div>
+    </div>
+  </div>
 </div>
+<script src="/static/js/ui.js"></script>
 <script src="/static/js/api.js"></script>
 <script src="/static/js/chat.js"></script>
 <script src="/static/js/result.js"></script>

@@ -6,6 +6,7 @@ const vm = require('node:vm');
 const assert = require('node:assert/strict');
 
 const src = fs.readFileSync(path.join(__dirname, '../src/static/js/settings.js'), 'utf8');
+const secretAttrsSrc = src.match(/  SECRET_ATTRS: '[\s\S]*?',\n/)[0];
 const fieldRowSrc = src.match(/  fieldRow\(label, inner\) \{[\s\S]*?\n  \},/)[0];
 const renderSrc = src.match(/  render\(c\) \{[\s\S]*?\n  \},/)[0];
 const saveSrc = src.match(/  async save\(\) \{[\s\S]*?\n  \},/)[0];
@@ -39,7 +40,7 @@ const SETTINGS = {
 {
   const context = { API: { esc: (s) => String(s) }, console };
   vm.createContext(context);
-  vm.runInContext(`globalThis.Settings = { ${fieldRowSrc} ${parseGroupsSrc} ${renderSrc} };`, context);
+  vm.runInContext(`globalThis.Settings = { ${secretAttrsSrc} ${fieldRowSrc} ${parseGroupsSrc} ${renderSrc} };`, context);
 
   const html = context.Settings.render(SETTINGS);
 

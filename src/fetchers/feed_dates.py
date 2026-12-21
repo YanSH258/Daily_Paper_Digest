@@ -1,6 +1,7 @@
 """Publication dates from feeds, without guessing dates from update timestamps."""
 from datetime import date, datetime, timedelta
 from email.utils import parsedate_to_datetime
+import calendar
 import re
 from urllib.parse import urlparse
 
@@ -91,6 +92,67 @@ def _raw_date(value: str) -> str:
     return raw
 
 
+
+_MONTHS = {name.lower(): index for index, name in enumerate(calendar.month_name) if name}
+_MONTHS.update({name.lower(): index for index, name in enumerate(calendar.month_abbr) if name})
+
+_SUMMARY_ONLINE = re.compile(
+    r"(?:Available|Published)\s+online[:\s]+(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", re.IGNORECASE)
+_SUMMARY_ISSUE = re.compile(
+    r"Publication\s+date[:\s]+(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", re.IGNORECASE)
+_SUMMARY_MONTH = re.compile(
+    r"Publication\s+date[:\s]+([A-Za-z]+)\s+(\d{4})", re.IGNORECASE)
+
+
+def _day_month_year(day: str, month: str, year: str) -> str:
+    """Return YYYY-MM-DD for an explicitly stated day/month/year, else the raw text."""
+    month_index = _MONTHS.get(month.strip().lower())
+    if not month_index:
+        return f"{day} {month} {year}"
+    try:
+        return date(int(year), month_index, int(day)).isoformat()
+    except (ValueError, TypeError):
+        return f"{day} {month} {year}"
+
+
+def _summary_date(entry) -> tuple[str, str]:
+    """Read dates that publishers put in the item description instead of a date element."""
+    summary = entry.get("summary") or entry.get("description") or ""
+    text = re.sub(r"<[^>]+>", " ", str(summary))
+    match = _SUMMARY_ONLINE.search(text)
+    if match:
+        return _day_month_year(*match.groups()), "rss_summary_online"
+    match = _SUMMARY_ISSUE.search(text)
+    if match:
+        return _day_month_year(*match.groups()), "rss_summary_issue"
+    match = _SUMMARY_MONTH.search(text)
+    if match:
+        month_index = _MONTHS.get(match.group(1).strip().lower())
+        if month_index:
+            return f"{int(match.group(2)):04d}-{month_index:02d}", "rss_summary_issue_partial"
+        return f"{match.group(1)} {match.group(2)}", "rss_summary_issue_partial"
+    return "", "missing"
+
+
+def _publisher_date(entry) -> tuple[str, str]:
+    """Publisher-specific date elements that feedparser exposes with a prism_ prefix."""
+    raw = entry.get("prism_publicationdate")
+    if raw:
+        return _raw_date(raw), "rss_prism_publicationdate"
+    raw = entry.get("prism_coverdate")
+    if raw:
+        return _raw_date(raw), "rss_prism_coverdate"
+    raw = entry.get("prism_coverdisplaydate")
+    if raw:
+        text = str(raw).strip()
+        for fmt in ("%d/%B/%Y", "%d %B %Y", "%d/%b/%Y", "%d %b %Y"):
+            try:
+                return datetime.strptime(text, fmt).date().isoformat(), "rss_prism_coverdisplaydate"
+            except ValueError:
+                pass
+        return _raw_date(text), "rss_prism_coverdisplaydate"
+    return "", "missing"
+
 def publication_date(entry) -> tuple[str, str]:
     """Select publication evidence; genuine published always has precedence.
 
@@ -111,6 +173,12 @@ def publication_date(entry) -> tuple[str, str]:
             return "", "rss_published"
     if _NATURE_DC_DATE in entry:
         return _raw_date(entry[_NATURE_DC_DATE]), "rss_dc_date"
+    raw, source = _publisher_date(entry)
+    if raw:
+        return raw, source
+    raw, source = _summary_date(entry)
+    if raw:
+        return raw, source
     return "", "missing"
 
 

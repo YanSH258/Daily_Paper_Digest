@@ -84,13 +84,13 @@ const Tracking = {
     try {
       await API.post("/api/watch/authors", { name: c.name, openalex_id: c.openalex_id });
       this.load();
-    } catch (e) { alert("添加失败: " + e.message); }
+    } catch (e) { UI.toast("添加失败：" + e.message, "error"); }
   },
 
   async removeAuthor(id) {
     try {
       await API.del("/api/watch/authors/" + id);
       this.load();
-    } catch (e) { alert("移除失败: " + e.message); }
+    } catch (e) { UI.toast("移除失败：" + e.message, "error"); }
   },
 };

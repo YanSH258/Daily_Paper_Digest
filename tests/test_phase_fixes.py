@@ -656,6 +656,54 @@ llm:
         self.assertFalse(payload["ok"])
         self.assertIn("认证失败", payload["error"])
 
+    def test_auth_error_names_which_key_was_rejected(self):
+        # 浏览器自动填充会把旧 Key 回填进输入框：认证失败时必须说明被拒的是输入框里的
+        # Key 还是已保存的 Key（带掩码），明文绝不回传
+        import httpx2
+        import openai as _openai
+
+        class FakeModels:
+            def list(self):
+                req = httpx2.Request("GET", "https://x.example.com/models")
+                resp = httpx2.Response(401, request=req, json={"error": {"message": "disabled"}})
+                raise _openai.AuthenticationError("Auth failed", response=resp, body=None)
+
+        class FakeClient:
+            def __init__(self, api_key, base_url, **kwargs):
+                self.models = FakeModels()
+
+        base = {"provider": "deepseek", "base_url": "https://x.example.com"}
+        self.ctx.config["llm"]["deepseek"]["api_key"] = "sk-saved-config-9999"
+        with unittest.mock.patch.object(_openai, "OpenAI", FakeClient):
+            typed, code1 = web_server._llm_models(self.ctx, {**base, "api_key": "sk-typed-in-form-1111"})
+            saved, code2 = web_server._llm_models(self.ctx, {**base, "api_key": "  "})
+
+        self.assertEqual((code1, code2), (200, 200))
+        self.assertEqual((typed["api_key_source"], typed["api_key_masked"]), ("form", "sk-t****1111"))
+        self.assertEqual((saved["api_key_source"], saved["api_key_masked"]), ("saved", "sk-s****9999"))
+        self.assertIn("输入框里的 Key sk-t****1111", typed["error"])
+        self.assertIn("已保存的 Key sk-s****9999", saved["error"])
+        for payload, secret in ((typed, "sk-typed-in-form-1111"), (saved, "sk-saved-config-9999")):
+            self.assertNotIn(secret, json.dumps(payload, ensure_ascii=False))
+
+    def test_connection_test_reports_which_key_was_used(self):
+        import openai as _openai
+
+        class FakeClient:
+            def __init__(self, api_key, base_url, **kwargs):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="正常"))])))
+
+        with unittest.mock.patch.object(_openai, "OpenAI", FakeClient):
+            payload, code = web_server._test_llm(self.ctx, {
+                "provider": "deepseek", "base_url": "https://x.example.com",
+                "model": "m", "api_key": "sk-typed-in-form-1111"})
+
+        self.assertEqual(code, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual((payload["api_key_source"], payload["api_key_masked"]), ("form", "sk-t****1111"))
+        self.assertNotIn("sk-typed-in-form-1111", json.dumps(payload, ensure_ascii=False))
+
     def test_non_ascii_api_key_rejected_before_request(self):
         # 占位符 Key（中文）在构造请求头时必然编码失败，应在发请求前给出人话提示
         for endpoint, payload_body in [

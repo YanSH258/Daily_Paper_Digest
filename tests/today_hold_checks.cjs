@@ -30,8 +30,8 @@ function loadToday(extra = {}) {
 (async()=>{
   const {els} = loadToday();
   const overview = els.get('todayOverview').innerHTML;
-  assert.match(overview, /<b>188<\/b><span>待评分\/失败重试</);   // 45 queued + 143 failed
-  assert.match(overview, /另有 73 篇已隔离/);
+  assert.match(overview, /<b>261<\/b><span>待核验\/待重试</);   // processing total
+  assert.match(overview, /其中 73 篇已隔离/);
   const list = (els.get('todayProcessing').children || []).map(c => c.innerHTML).join('\n');
   assert.match(list, /评分失败·将重试/);
   assert.match(list, /排队等评分预算/);

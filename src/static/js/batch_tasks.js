@@ -33,7 +33,7 @@ const BatchTasks = {
       if (!res.ok) throw new Error(API.errorMessage(res.error));
       this.previous.set(res.task_id, "running");
       await this.load();
-    } catch (error) { alert("重试未提交：" + API.errorMessage(error)); }
+    } catch (error) { UI.toast("重试未提交：" + API.errorMessage(error), "error"); }
     finally { this.posting = false; }
   },
   async load() {
@@ -57,7 +57,11 @@ const BatchTasks = {
           }
         }
       }
-      for (const target of targets) this.render(target, target.id === "batchTaskNotice" ? res.items.slice(0, 1) : res.items);
+      for (const target of targets) {
+        const items = target.id === "batchTaskNotice" ? res.items.slice(0, 1) : res.items;
+        this.render(target, items);
+        if (target.id === "batchTaskNotice") target.hidden = items.length === 0;
+      }
       if (typeof Library !== "undefined") {
         Library.renderBatchBar();
         if (reload) Library.load();
@@ -75,8 +79,9 @@ const BatchTasks = {
       const incomplete = task.results.filter(r => !r.ok || r.warnings?.length);
       const retryable = incomplete.length || task.pending_ids.length;
       const resultText = r => r.error || r.warnings?.join("；") || (r.outcome === "skipped" ? "已有译文，跳过" : "完成");
-      return `<div class="card small">
-        <strong>${task.kind === "zotero" ? "Zotero 推送" : "标题翻译"} · ${API.esc(statuses[task.status] || task.status)}</strong>
+      const statusTone = task.status === "success" ? "green" : task.status === "failed" || task.status === "interrupted" ? "red" : task.status === "partial" ? "amber" : "blue";
+      return `<div class="batch-task-card">
+        <strong>${task.kind === "zotero" ? "Zotero 推送" : "标题翻译"} <span class="badge ${statusTone}">${API.esc(statuses[task.status] || task.status)}</span></strong>
         <p class="muted">${API.esc(task.started_at || "")}</p>
         <p role="status">已处理 ${API.esc(task.completed)} / ${API.esc(task.total)} 篇 · 未完成 ${API.esc(incomplete.length + task.pending_ids.length)} 篇</p>
         <progress max="${API.esc(task.total || 1)}" value="${API.esc(task.completed)}" aria-label="后台任务进度"></progress>
@@ -86,10 +91,10 @@ const BatchTasks = {
           ${task.results.map(r => `<li><a href="/article/${encodeURIComponent(r.id)}" target="_blank" rel="noopener">${API.esc(r.title || `文献 ${r.id}`)}</a>：${API.esc(resultText(r))}</li>`).join("")}
           ${task.pending_ids.map(id => `<li>文献 ${API.esc(id)}：${task.status === "running" ? "待完成" : "未完成，请核对后重试"}</li>`).join("")}
         </ul></details>
-        ${task.retry_task_id ? "<p>已提交重试任务，请查看最新记录。</p>" : task.status !== "running" && retryable ? `<button class="secondary" data-batch-retry="${API.esc(task.task_id)}">仅重试失败 / 未完成项</button>` : ""}
+        ${task.retry_task_id ? "<p>已提交重试任务，请查看最新记录。</p>" : task.status !== "running" && retryable ? `<button class="secondary small-btn" data-batch-retry="${API.esc(task.task_id)}">仅重试失败 / 未完成项</button>` : ""}
         ${incomplete.some(r => r.retryable === false) ? "<p>部分条目需先人工恢复 Zotero 关联，未纳入自动重试。</p>" : ""}
       </div>`;
-    }).join("") : '<p class="small muted">暂无后台操作。批量推送和标题翻译的进度将在这里显示。</p>';
+    }).join("") : '<div class="empty-state">暂无后台操作。批量推送和标题翻译的进度会显示在这里。</div>';
     for (const details of target.querySelectorAll("[data-batch-details]")) {
       details.ontoggle = () => {
         if (details.open) this.expanded.add(details.dataset.batchDetails);

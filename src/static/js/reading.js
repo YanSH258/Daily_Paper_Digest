@@ -18,7 +18,11 @@ const Reading = {
       this.status = btn.dataset.status;
       this.page = 0;
       this.selection.clear();
-      tabs.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === btn));
+      tabs.querySelectorAll(".tab").forEach((t) => {
+        const on = t === btn;
+        t.classList.toggle("active", on);
+        t.setAttribute("aria-selected", on ? "true" : "false");
+      });
       this.load();
     });
     document.getElementById("readingTopic").addEventListener("change", () => {
@@ -27,16 +31,39 @@ const Reading = {
       this.selection.clear();
       this.load();
     });
-    tabs.querySelector('[data-status="queued"]').classList.add("active");
-    // 方向筛选与文献库保持一致
-    const src = document.getElementById("topic");
-    const dst = document.getElementById("readingTopic");
-    for (const opt of src.options) {
-      if (opt.value === "") continue;
-      const o = document.createElement("option");
-      o.value = opt.value; o.textContent = opt.textContent;
-      dst.appendChild(o);
+    const initial = tabs.querySelector('[data-status="queued"]');
+    initial.classList.add("active");
+    initial.setAttribute("aria-selected", "true");
+    this.loadTopics();
+  },
+
+  /** 阅读清单可能先于文献库打开：单独取一次方向列表，避免筛选下拉为空 */
+  async loadTopics() {
+    if (this._topicsLoaded) return;
+    try {
+      const data = await API.get("/api/articles?limit=1&min_score=0");
+      const names = data.topic_names || [];
+      if (!names.length) return;
+      this.fillTopics(names);
+      this._topicsLoaded = true;
+    } catch (e) { /* 方向列表加载失败不阻塞清单 */ }
+  },
+
+  fillTopics(names) {
+    const sel = document.getElementById("readingTopic");
+    if (!sel) return;
+    const first = sel.options[0];
+    const current = sel.value;
+    sel.innerHTML = "";
+    if (first) sel.appendChild(first);
+    for (const n of names) {
+      const opt = document.createElement("option");
+      opt.value = n;
+      opt.textContent = n;
+      if (n === current) opt.selected = true;
+      sel.appendChild(opt);
     }
+    if ([...sel.options].some((o) => o.value === current)) sel.value = current;
   },
 
   refresh() {
@@ -46,7 +73,8 @@ const Reading = {
 
   async load() {
     const summaryEl = document.getElementById("readingSummary");
-    summaryEl.textContent = "查询中...";
+    summaryEl.textContent = "查询中…";
+    this.renderLoading();
     const params = new URLSearchParams({
       read_status: this.status,
       topic: this.topic,
@@ -61,40 +89,64 @@ const Reading = {
       this.renderPagination();
       summaryEl.textContent = `共 ${this.total} 篇`;
     } catch (e) {
-      summaryEl.textContent = "查询失败: " + e.message;
+      summaryEl.textContent = "查询失败";
+      const el = document.getElementById("readingList");
+      el.innerHTML = `
+        <div class="error-state">
+          ${API.icon ? API.icon("alert") : ""}
+          <strong>阅读清单加载失败</strong>
+          <span>${API.esc(e.message)}</span>
+          <button class="secondary small-btn" onclick="Reading.load()">重试</button>
+        </div>`;
+      const pager = document.getElementById("readingPagination");
+      if (pager) pager.innerHTML = "";
     }
+  },
+
+  renderLoading() {
+    const el = document.getElementById("readingList");
+    if (!el) return;
+    el.innerHTML = Array.from({ length: 5 }).map(() =>
+      '<div class="reading-row"><div class="skeleton" style="width:100%;height:34px"></div></div>'
+    ).join("");
   },
 
   renderList(items) {
     const el = document.getElementById("readingList");
     el.innerHTML = "";
     if (!items.length) {
-      el.innerHTML = '<div class="empty-state">这个状态下暂时没有文献。</div>';
+      el.innerHTML = `
+        <div class="empty-state">
+          ${API.icon ? API.icon("bookmark") : ""}
+          <strong>这个状态下暂时没有文献</strong>
+          <span>在文献库勾选论文并「加入待读」后会出现在这里。</span>
+        </div>`;
       this.renderBatchBar();
       return;
     }
     for (const a of items) {
       const score = Number(a.relevance || 0);
+      const scoreClass = API.scoreClass ? API.scoreClass(score) : (score >= 8 ? "high" : score >= 6 ? "mid" : "low");
       const checked = this.selection.has(a.id);
       const row = document.createElement("div");
       row.className = "reading-row";
       row.innerHTML = `
-        <input type="checkbox" data-check="${a.id}" ${checked ? "checked" : ""} />
-        <div class="feed-card-score ${score >= 8 ? "high" : score >= 6 ? "mid" : "low"}">${score ? score.toFixed(1) : "—"}</div>
+        <input type="checkbox" data-check="${a.id}" ${checked ? "checked" : ""} aria-label="选择 ${API.esc(API.cleanTitle(a.title || ""))}" />
+        <span class="feed-card-score ${scoreClass}" title="相关性评分 0–10">${score ? score.toFixed(1) : "—"}</span>
         <div class="reading-row-main">
           <a class="reading-row-title" href="/article/${a.id}" target="_blank">${API.esc(API.cleanTitle(a.title || ""))}</a>
           <div class="small muted">
             <span class="journal-tag">${API.esc(a.journal || "")}</span>
             <span class="topic-tag">${API.esc(a.topic || "")}</span>
-            ${a.has_analysis ? "✅ AI 解读" : "📄 仅摘要"}
-            ${a.read_status === "read" ? " · 已读" : a.read_status === "reading" ? " · 在读" : ""}
+            ${a.has_analysis ? '<span class="badge blue">AI 解读</span>' : ""}
+            ${a.read_status === "read" ? "已读" : a.read_status === "reading" ? "在读" : ""}
           </div>
         </div>
         <div class="reading-row-ops">
           ${this.status !== "reading" ? `<button class="secondary small-btn" onclick="Reading.setStatus(${a.id}, 'reading')">开始读</button>` : ""}
           ${this.status !== "read" ? `<button class="secondary small-btn" onclick="Reading.setStatus(${a.id}, 'read')">已读</button>` : ""}
           <button class="secondary small-btn" onclick="Reading.setStatus(${a.id}, '')">移出</button>
-          <a class="link-btn" onclick="Detail.open(${a.id})">详情</a>
+          <button class="link-btn" onclick="Detail.open(${a.id})">详情</button>
         </div>
       `;
       row.querySelector("[data-check]").addEventListener("change", (e) => {
@@ -126,7 +178,7 @@ const Reading = {
       this.selection.delete(id);
       this.load();
     } catch (e) {
-      alert("更新失败: " + e.message);
+      UI.toast("更新失败：" + e.message, "error");
     }
   },
 
@@ -141,10 +193,10 @@ const Reading = {
         this.selection.clear();
         this.load();
       } else {
-        alert(resp.error || "批量更新失败");
+        UI.toast(resp.error || "批量更新失败", "error");
       }
     } catch (e) {
-      alert("批量更新失败: " + e.message);
+      UI.toast("批量更新失败：" + e.message, "error");
     }
   },
 
@@ -160,7 +212,7 @@ const Reading = {
       const text = await res.text();
       this.download(text, `reading.${fmt}`);
     } catch (e) {
-      alert("导出失败: " + e.message);
+      UI.toast("导出失败：" + e.message, "error");
     }
   },
 

@@ -1,0 +1,51 @@
+/* Daily Paper Digest · 研究结果页（多论文对比 / Related Work 草稿） */
+body { background: var(--bg); }
+
+.wrap {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 28px 24px 72px;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 12px 4px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: var(--shadow-sm);
+}
+.back:hover { background: var(--surface-3); color: var(--text); }
+.back .icon { width: 15px; height: 15px; }
+.topbar-actions { display: flex; align-items: center; gap: 10px; }
+.meta { color: var(--text-2); font-size: 11.5px; }
+
+.card {
+  padding: 30px 34px;
+  border-radius: var(--radius-lg);
+}
+.card .md { font-size: 14.5px; line-height: 1.78; }
+.card .md h1, .card .md h2 { margin: 24px 0 10px; font-size: 19px; }
+.card .md h1:first-child, .card .md h2:first-child { margin-top: 0; }
+.card .md h3, .card .md h4 { margin: 18px 0 6px; font-size: 15px; }
+.card .md table { margin: 14px 0; }
+.card .md th { background: var(--surface-3); }
+
+@media (max-width: 700px) {
+  .wrap { padding: 16px 14px 56px; }
+  .card { padding: 20px 18px; }
+  .topbar { flex-wrap: wrap; }
+  .topbar-actions { width: 100%; justify-content: space-between; }
+}

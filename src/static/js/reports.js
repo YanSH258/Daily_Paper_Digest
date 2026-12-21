@@ -14,7 +14,7 @@ const Reports = {
   },
 
   errorRow(tbody, columns, label, error, retry) {
-    tbody.innerHTML = `<tr><td colspan="${columns}" class="err">${API.esc(label)}: ${API.esc(API.errorMessage(error))} <button class="secondary">重试加载</button></td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="${columns}" class="err">${API.esc(label)}: ${API.esc(API.errorMessage(error))} <button class="secondary small-btn">重试加载</button></td></tr>`;
     tbody.querySelector("button").onclick = retry;
   },
 
@@ -91,8 +91,16 @@ const Reports = {
             const button = document.createElement("button");
             button.className = "secondary";
             button.textContent = `${delivery.channel}：${label}`;
-            button.onclick = () => {
-              if (confirm(question)) this.recover(v.version_id, action, body, button);
+            button.onclick = async () => {
+              const ok = typeof UI !== "undefined"
+                ? await UI.confirm({
+                    title: `${delivery.channel} · ${label}`,
+                    message: question,
+                    confirmText: label,
+                    danger: action.startsWith("recover") || action === "resolve-send",
+                  })
+                : confirm(question);
+              if (ok) this.recover(v.version_id, action, body, button);
             };
             tr.lastElementChild.appendChild(button);
           };
@@ -264,7 +272,14 @@ const Reports = {
   },
 
   async genWeekly() {
-    if (!confirm("将汇总本周文献生成 legacy 周报（不调用 LLM、不推送），继续？")) return;
+    const ok = typeof UI !== "undefined"
+      ? await UI.confirm({
+          title: "生成本周周报？",
+          message: "汇总本周文献生成旧版周报；不调用 LLM，也不推送。",
+          confirmText: "生成",
+        })
+      : confirm("将汇总本周文献生成 legacy 周报（不调用 LLM、不推送），继续？");
+    if (!ok) return;
     try {
       const resp = await API.post("/api/run", { mode: "weekly" });
       if (!resp.ok) throw new Error(API.errorMessage(resp.error));

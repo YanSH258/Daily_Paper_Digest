@@ -6,6 +6,7 @@ const vm = require('node:vm');
 const assert = require('node:assert/strict');
 
 const src = fs.readFileSync(path.join(__dirname, '../src/static/js/settings.js'), 'utf8');
+const secretAttrsSrc = src.match(/  SECRET_ATTRS: '[\s\S]*?',\n/)[0];
 const fieldRowSrc = src.match(/  fieldRow\(label, inner\) \{[\s\S]*?\n  \},/)[0];
 const renderSrc = src.match(/  render\(c\) \{[\s\S]*?\n  \},/)[0];
 const parseGroupsSrc = src.match(/  parseTopicGroups\(text\) \{[\s\S]*?\n  \},/)[0];
@@ -86,7 +87,7 @@ function makeContext({ settings = SETTINGS, provider = 'deepseek', model = 'deep
   };
   vm.createContext(context);
   vm.runInContext(
-    `globalThis.Settings = { ${fieldRowSrc} ${parseGroupsSrc} getProvider: () => ${JSON.stringify(provider)},
+    `globalThis.Settings = { ${secretAttrsSrc} ${fieldRowSrc} ${parseGroupsSrc} getProvider: () => ${JSON.stringify(provider)},
        getModelValue: () => ${JSON.stringify(model)},
        load: async () => {}, ${renderSrc} ${saveSrc} };`,
     context,
