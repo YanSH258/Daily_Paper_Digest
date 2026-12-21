@@ -24,8 +24,10 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from core.analyzer import LLMAnalyzer
 from core.db import Database
 from core.explorer import Explorer
+from core.batch_tasks import BatchTaskRunner, BatchTaskError, article_ids, task_view
+from processing import task_status_and_error
 from core.fetcher import JournalFetcher, detect_publisher_from_url
-from core.notifier import Notifier, classify_article
+from core.notifier import Notifier, active_topic_names, classify_article, configure_topic_groups
 from digest.service import DigestError, DigestService
 from main import (DEFAULT_SCHEDULER_TIMEZONE, get_scheduler_timezone, load_config,
                   load_config_from_obj, run_once, setup_logging, validate_config,
@@ -84,6 +86,7 @@ class TaskRunner:
     def attach_db(self, db: Database) -> None:
         """注入数据库实例，用于持久化任务运行记录。"""
         self._db = db
+        self.batch = BatchTaskRunner(db)
         self.state: dict[str, Any] = {
             "running": False,
             "task_id": None,
@@ -96,9 +99,34 @@ class TaskRunner:
             "last_report": None,
             "run_count": 0,
             "success_count": 0,
+            "partial_count": 0,
             "failure_count": 0,
+            "last_status": None,
             "last_stats": None,
         }
+        if db is not None:
+            try:
+                runs = [r for r in db.list_task_runs(limit=1000) if r.get("trigger") != "batch"]
+                if isinstance(runs, list) and runs:
+                    latest = runs[0]
+                    self.state.update({
+                        "task_id": latest.get("task_id"),
+                        "trigger": latest.get("trigger"),
+                        "mode": latest.get("mode"),
+                        "started_at": latest.get("started_at"),
+                        "ended_at": latest.get("ended_at"),
+                        "last_status": latest.get("status"),
+                        "last_error": latest.get("error"),
+                        "last_stats": latest.get("stats"),
+                        "run_count": len(runs),
+                        "success_count": sum(r.get("status") == "success" for r in runs),
+                        "partial_count": sum(r.get("status") == "partial" for r in runs),
+                        "failure_count": sum(r.get("status") in ("failed", "interrupted") for r in runs),
+                    })
+                    latest_success = next((r for r in runs if r.get("status") == "success"), None)
+                    self.state["last_success_at"] = (latest_success or {}).get("ended_at")
+            except Exception:  # noqa: BLE001 - 状态恢复失败不阻断 Web 启动
+                logger.debug("恢复历史任务状态失败", exc_info=True)
 
     def _make_run_cfg(self, mode: str, base_config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         cfg = copy.deepcopy(base_config if base_config is not None else self._base_config)
@@ -134,6 +162,7 @@ class TaskRunner:
                 "started_at": datetime.now().isoformat(timespec="seconds"),
                 "ended_at": None,
                 "last_error": None,
+                "last_status": "running",
                 "last_stats": None,
             })
 
@@ -150,7 +179,7 @@ class TaskRunner:
                   config_snapshot: Optional[dict[str, Any]] = None) -> None:
         base = config_snapshot if config_snapshot is not None else copy.deepcopy(self._base_config)
         cfg = self._make_run_cfg(mode, base)
-        success = False
+        status = "failed"
         error_msg = None
         stats: Optional[dict[str, Any]] = None
 
@@ -167,11 +196,10 @@ class TaskRunner:
                     cfg, date_str=date_str, task_id=task_id,
                     trial=run_mode == "trial", preview=run_mode == "preview", refresh=refresh,
                 )
-            success = not (stats and stats.get("digest_overall_status") == "failed")
-            if not success:
-                error_msg = "; ".join(e.get("message", "日报失败") for e in stats.get("digest_errors", [])) or "日报生成失败"
-            logger.info("任务完成: task_id=%s", task_id)
+            status, error_msg = task_status_and_error(stats)
+            logger.info("任务完成: task_id=%s status=%s", task_id, status)
         except Exception as e:  # pragma: no cover - 运行期保护
+            status = "failed"
             error_msg = f"{type(e).__name__}: {e}\n{traceback.format_exc()}"
             logger.error("任务失败: task_id=%s, error=%s", task_id, e, exc_info=True)
 
@@ -179,24 +207,22 @@ class TaskRunner:
             self.state["running"] = False
             self.state["ended_at"] = datetime.now().isoformat(timespec="seconds")
             self.state["run_count"] += 1
+            self.state["last_status"] = status
             if stats is not None:
                 self.state["last_stats"] = stats
-            if success:
+            if status == "success":
                 self.state["success_count"] += 1
                 self.state["last_success_at"] = self.state["ended_at"]
+            elif status == "partial":
+                self.state["partial_count"] += 1
+                self.state["last_error"] = error_msg
             else:
                 self.state["failure_count"] += 1
                 self.state["last_error"] = error_msg
 
         if self._db is not None:
-            status = "success" if success else "failed"
-            if success and stats and (stats.get("db_errors") or stats.get("scored_failed")
-                                      or stats.get("analyzed_failed")
-                                      or stats.get("source_failed") or stats.get("source_incomplete")
-                                      or stats.get("digest_overall_status") == "partial"):
-                status = "partial"
             self._db.task_finish(task_id, status=status, stats=stats, error=error_msg,
-                                 stage="done" if success else "failed")
+                                 stage="failed" if status == "failed" else "done")
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
@@ -227,7 +253,11 @@ class TaskRunner:
         logger.info("已启动网页端调度线程: run_time=%s", run_time)
 
     def stop_scheduler(self) -> None:
+        # 调度循环用 stop_event.wait(30) 轮询，置位后至多 30 秒自行退出；
+        # daemon 线程不阻塞进程，这里无需 join。
         self._scheduler_stop.set()
+        self._scheduler_thread = None
+        logger.info("已停止网页端调度线程")
 
     def _scheduler_loop(self, run_time: str, timezone, stop_event: threading.Event) -> None:
         hour, minute = map(int, validate_scheduler_time(run_time).split(":"))
@@ -250,6 +280,7 @@ class WebContext:
         self.config_path = str(resolve_config_file(config_path))
         self.config = load_config(self.config_path)
         validate_config(self.config)
+        configure_topic_groups(self.config)
         self.runner = TaskRunner(self.config)
         self.db = Database(self.config["database"]["path"])
         self.runner.attach_db(self.db)
@@ -354,7 +385,7 @@ def _list_articles(ctx: WebContext, query: dict[str, list[str]]) -> dict[str, An
         # 2. 数据库层面物理分页，避免全量内存加载（不含 fulltext_text 大字段）
         sql = (
             "SELECT id, doi, title, journal, authors, pub_date, url, relevance, analysis, "
-            "abstract, starred, tags, created_at, topic, relevance_reason, score_status, "
+            "abstract, starred, tags, created_at, topic, relevance_reason, score_status, score_error, "
             "evidence_level, analysis_status, read_status, relevance_feedback, "
             "zotero_key, discovered_via, cited_count, sim_prior, title_zh, "
             "jm.if_value AS impact_factor, jm.cas_zone AS cas_zone "
@@ -394,6 +425,7 @@ def _list_articles(ctx: WebContext, query: dict[str, list[str]]) -> dict[str, An
             "offset": offset,
             "limit": limit,
             "journals": journals,
+            "topic_names": active_topic_names(),
             "recent_report_dates": recent_dates,
         }
     finally:
@@ -759,19 +791,26 @@ def _journal_metrics_reseed(ctx: WebContext) -> tuple[dict[str, Any], int]:
 
 
 def _batch_translate_titles(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any], int]:
-    """批量用免费接口翻译标题（默认 MyMemory）。
+    """批量翻译标题：默认走已配置的 LLM（一次批量调用），未配置时回退免费接口。
 
     传 ids：只翻译这些文章（适合「当前页」）；
     不传 ids：按全局高相关未译条目取 limit 条。
     """
-    from utils.translate import looks_chinese, translate_title
+    from utils.translate import (
+        looks_chinese,
+        llm_provider_cfg,
+        translate_title,
+        translate_titles_llm,
+    )
 
     try:
         limit = int(data.get("limit") or 30)
     except (TypeError, ValueError):
         limit = 30
     limit = max(1, min(limit, 100))
-    provider = str(data.get("provider") or "mymemory").strip().lower()
+    provider = str(data.get("provider") or "auto").strip().lower()
+    if provider == "auto":
+        provider = "llm" if llm_provider_cfg(ctx.config) else "mymemory"
     email = str(ctx.config.get("unpaywall_email") or "")
     libre_url = str(data.get("libre_url") or "")
     libre_key = str(data.get("libre_key") or "")
@@ -788,6 +827,7 @@ def _batch_translate_titles(ctx: WebContext, data: dict[str, Any]) -> tuple[dict
     translated = 0
     skipped = 0
     failed = 0
+    pending: list[tuple[int, str]] = []
     for row in rows:
         aid = row.get("id")
         title = (row.get("title") or "").strip()
@@ -802,15 +842,23 @@ def _batch_translate_titles(ctx: WebContext, data: dict[str, Any]) -> tuple[dict
             ctx.db.update_article_fields(aid, title_zh=title)
             skipped += 1
             continue
-        zh = translate_title(
-            title, provider=provider,
-            libre_url=libre_url, libre_key=libre_key, email=email, pause=0.4,
-        )
+        pending.append((aid, title))
+
+    # LLM 路径：一次批量调用；未译出的条目回退免费接口逐条补
+    free_provider = provider if provider in ("mymemory", "libretranslate") else "mymemory"
+    zh_map = translate_titles_llm([t for _, t in pending], ctx.config) if provider == "llm" else {}
+    for aid, title in pending:
+        zh = zh_map.get(title)
+        if not zh:
+            zh = translate_title(
+                title, provider=free_provider,
+                libre_url=libre_url, libre_key=libre_key, email=email, pause=0.4,
+            )
         if not zh:
             # 一次重试，缓解免费接口偶发失败
             time.sleep(1.2)
             zh = translate_title(
-                title, provider=provider,
+                title, provider=free_provider,
                 libre_url=libre_url, libre_key=libre_key, email=email, pause=0.2,
             )
         if zh:
@@ -978,7 +1026,9 @@ _SETTINGS_FIELDS = [
     "relevance_threshold", "research_topics",
     "fetcher.use_fulltext", "fetcher.use_browser",
     "fetcher.max_articles_per_journal", "fetcher.date_filter_days",
-    "scheduler.run_time", "scheduler.timezone", "web.api_token", "web.api_token_clear", "web.protect_read",
+    "processing.max_score_articles_per_run",
+    "scheduler.run_time", "scheduler.timezone",
+    "web.enable_scheduler", "web.api_token", "web.api_token_clear", "web.protect_read",
     "output.email_enabled", "output.email_recipients",
     "output.email_smtp_server", "output.email_smtp_port",
     "output.email_username", "output.email_password", "output.email_password_clear",
@@ -987,6 +1037,7 @@ _SETTINGS_FIELDS = [
     "zotero.include_note", "zotero.attach_oa_pdf",
     "tracking.enabled", "tracking.citation_check_days", "tracking.author_check_days",
     "openalex.api_key",
+    "digest.categories", "topic_groups",
 ]
 
 
@@ -1004,6 +1055,8 @@ def _settings_view(ctx: WebContext) -> dict[str, Any]:
     zotero = c.get("zotero", {}) or {}
     tracking_cfg = c.get("tracking", {}) or {}
     openalex = c.get("openalex", {}) or {}
+    digest_cfg = c.get("digest", {}) or {}
+    digest_daily = digest_cfg.get("daily", {}) or {}
 
     # 已配置的 provider 列表（供前端切换时回填 base_url / model）
     known_providers: dict[str, dict[str, Any]] = {}
@@ -1033,6 +1086,10 @@ def _settings_view(ctx: WebContext) -> dict[str, Any]:
             "max_articles_per_journal": fetcher.get("max_articles_per_journal"),
             "date_filter_days": fetcher.get("date_filter_days"),
         },
+        "processing": {
+            "max_score_articles_per_run": (c.get("processing", {}) or {}).get(
+                "max_score_articles_per_run", 100),
+        },
         "scheduler": {
             **(c.get("scheduler", {}) or {}),
             "timezone": (c.get("scheduler", {}) or {}).get("timezone", DEFAULT_SCHEDULER_TIMEZONE),
@@ -1059,6 +1116,17 @@ def _settings_view(ctx: WebContext) -> dict[str, Any]:
             "api_key_set": bool(openalex.get("api_key")),
             "api_key_masked": _mask_secret(openalex.get("api_key")),
         },
+        "digest": {
+            "categories": bool(digest_cfg.get("categories", True)),
+            "category_limits_configured": bool(
+                digest_daily.get("category_limits") or digest_daily.get("quotas")
+            ),
+        },
+        "topic_groups": [
+            {"name": str(g.get("name") or ""),
+             "keywords": [str(k) for k in (g.get("keywords") or [])]}
+            for g in (c.get("topic_groups") or []) if isinstance(g, dict)
+        ],
         "output": {
             "email_enabled": bool(email.get("enabled")),
             "email_recipients": email.get("recipients", []),
@@ -1113,17 +1181,28 @@ def _save_settings(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any
                 node = node[k]
             return node
 
-        provider = str(updates.get("llm.provider") or cfg.get("llm", {}).get("provider") or "deepseek")
+        raw_provider = updates.get("llm.provider")
+        if raw_provider is not None:
+            # 提供方名随请求出现时必须合法：不合法直接拒绝，
+            # 绝不静默跳过——否则同请求里的 model/base_url/api_key 会被写到
+            # 回退提供方（污染原配置）或没人引用的孤儿分节。
+            new_provider = str(raw_provider).strip()
+            if not new_provider:
+                return {"ok": False, "error": "提供方名不能为空：请填写「新建提供方」名称或从下拉框选择"}, 400
+            if not re.match(r"^[A-Za-z0-9_-]{1,32}$", new_provider):
+                return {"ok": False,
+                        "error": f"提供方名「{new_provider}」无效：只能包含字母、数字、下划线、短横线（1-32 位）"}, 400
+            provider = new_provider
+        else:
+            provider = str(cfg.get("llm", {}).get("provider") or "deepseek")
         changed: list[str] = []
 
         try:
             for key, value in updates.items():
                 if key == "llm.provider":
-                    # 自定义提供方：任意字母/数字/下划线/短横线组合
-                    s = str(value).strip()
-                    if s and re.match(r"^[A-Za-z0-9_-]{1,32}$", s):
-                        ensure(["llm"])["provider"] = s
-                        changed.append(key)
+                    # 自定义提供方：任意字母/数字/下划线/短横线组合（合法性已在上方校验）
+                    ensure(["llm"])["provider"] = str(value).strip()
+                    changed.append(key)
                 elif key == "llm.model":
                     if value:
                         ensure(["llm", provider])["model"] = str(value)
@@ -1145,10 +1224,33 @@ def _save_settings(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any
                         cfg["relevance_threshold"] = v
                         changed.append(key)
                 elif key == "research_topics":
+                    # 键随请求出现即生效（含空列表=显式清空）；前端脏字段 diff
+                    # 保证只有用户真的改动了方向才会提交，不会误清。
                     topics = [str(t).strip() for t in (value or []) if str(t).strip()]
-                    if topics:
-                        cfg["research_topics"] = topics
-                        changed.append(key)
+                    cfg["research_topics"] = topics
+                    changed.append(key)
+                elif key == "digest.categories":
+                    # false = 中性模式（类别加分统一、无配额）；与已配置的
+                    # category_limits 冲突时由写盘前的 validate_config 拒绝
+                    ensure(["digest"])["categories"] = parse_json_bool({key: value}, key)
+                    changed.append(key)
+                elif key == "topic_groups":
+                    # 自定义子方向分组：非法整单拒绝——运行时静默回退内置表会掩盖错误
+                    if not isinstance(value, list):
+                        return {"ok": False, "error": "topic_groups 必须是列表"}, 400
+                    groups = []
+                    for i, g in enumerate(value):
+                        name = str(g.get("name") or "").strip() if isinstance(g, dict) else ""
+                        keywords = (
+                            [str(k).strip() for k in (g.get("keywords") or []) if str(k).strip()]
+                            if isinstance(g, dict) else []
+                        )
+                        if not name or not keywords:
+                            return {"ok": False,
+                                    "error": f"topic_groups 第 {i + 1} 项无效：需要非空 name 和 keywords"}, 400
+                        groups.append({"name": name, "keywords": keywords})
+                    cfg["topic_groups"] = groups  # 空列表 = 恢复内置分组
+                    changed.append(key)
                 elif key == "scheduler.run_time":
                     ensure(["scheduler"])["run_time"] = validate_scheduler_time(value)
                     changed.append(key)
@@ -1174,6 +1276,9 @@ def _save_settings(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any
                     if value:  # 留空 = 保持不变
                         ensure(["openalex"])["api_key"] = str(value).strip()
                         changed.append(key)
+                elif key == "web.enable_scheduler":
+                    ensure(["web"])["enable_scheduler"] = parse_json_bool({key: value}, key)
+                    changed.append(key)
                 elif key == "web.protect_read":
                     ensure(["web"])["protect_read"] = parse_json_bool({key: value}, key)
                     changed.append(key)
@@ -1248,6 +1353,10 @@ def _save_settings(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any
                     else:
                         node[sub] = parse_json_bool({key: value}, key)
                     changed.append(key)
+                elif key == "processing.max_score_articles_per_run":
+                    # 每轮评分预算：夹取到 1-5000，防止 0 停掉评分或超大值拖垮单轮任务
+                    ensure(["processing"])["max_score_articles_per_run"] = max(1, min(int(value), 5000))
+                    changed.append(key)
         except (ValueError, TypeError, RequestBodyError) as e:
             return {"ok": False, "error": f"字段值格式无效: {e}"}, 400
 
@@ -1281,26 +1390,65 @@ def _save_settings(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any
         _oa.configure(ctx.config)
     except Exception:
         pass
-    if ("scheduler.run_time" in changed or "scheduler.timezone" in changed) and ctx.enable_scheduler:
+    try:
+        configure_topic_groups(ctx.config)
+    except Exception:
+        pass
+    if "web.enable_scheduler" in changed:
+        ctx.enable_scheduler = bool((ctx.config.get("web") or {}).get("enable_scheduler", False))
+    sched_touched = ("web.enable_scheduler" in changed
+                     or "scheduler.run_time" in changed or "scheduler.timezone" in changed)
+    if sched_touched and ctx.enable_scheduler:
         new_run_time = str((ctx.config.get("scheduler") or {}).get("run_time", "08:00"))
         ctx.runner.start_scheduler(run_time=new_run_time)
-        logger.info("scheduler 配置已变更，调度线程已按 %s 重启", new_run_time)
+        logger.info("调度配置已变更，调度线程已按 %s 启动/重启", new_run_time)
+    elif "web.enable_scheduler" in changed:
+        ctx.runner.stop_scheduler()
+        logger.info("网页端定时调度已关闭")
 
     return {"ok": True, "changed": changed}, 200
+
+
+_MANUAL_SCORE_SQL = (
+    "(COALESCE(score_model,'')='manual' OR COALESCE(score_basis,'')='manual' "
+    "OR COALESCE(discovered_via,'')='manual')"
+)
+_MODEL_SCORE_SQL = (
+    f"(relevance IS NOT NULL AND NOT {_MANUAL_SCORE_SQL} "
+    "AND trim(COALESCE(score_model,'')) != '')"
+)
+_UNKNOWN_SCORE_SQL = (
+    f"(relevance IS NOT NULL AND NOT {_MANUAL_SCORE_SQL} AND NOT {_MODEL_SCORE_SQL})"
+)
 
 
 def _db_summary(ctx: WebContext) -> dict[str, Any]:
     conn = ctx.connect_db()
     try:
-        total = conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0]
-        analyzed = conn.execute(
-            "SELECT COUNT(*) FROM articles WHERE analysis IS NOT NULL AND analysis != ''"
-        ).fetchone()[0]
-        avg_score = conn.execute("SELECT ROUND(AVG(COALESCE(relevance, 0)), 2) FROM articles").fetchone()[0]
+        row = conn.execute(
+            "SELECT COUNT(*), "
+            "SUM(CASE WHEN analysis IS NOT NULL AND analysis != '' THEN 1 ELSE 0 END), "
+            f"ROUND(AVG(CASE WHEN {_MODEL_SCORE_SQL} THEN relevance END), 2), "
+            f"SUM(CASE WHEN {_MODEL_SCORE_SQL} THEN 1 ELSE 0 END), "
+            f"ROUND(AVG(CASE WHEN {_MANUAL_SCORE_SQL} THEN relevance END), 2), "
+            f"SUM(CASE WHEN {_MANUAL_SCORE_SQL} AND relevance IS NOT NULL THEN 1 ELSE 0 END), "
+            f"ROUND(AVG(CASE WHEN {_UNKNOWN_SCORE_SQL} THEN relevance END), 2), "
+            f"SUM(CASE WHEN {_UNKNOWN_SCORE_SQL} THEN 1 ELSE 0 END), "
+            "ROUND(AVG(relevance), 2) FROM articles"
+        ).fetchone()
+        model_avg = row[2] or 0
         return {
-            "total_articles": total,
-            "analyzed_articles": analyzed,
-            "avg_relevance": avg_score or 0,
+            "total_articles": row[0],
+            "analyzed_articles": row[1] or 0,
+            # Compatibility field now has an unambiguous model-only definition.
+            "avg_relevance": model_avg,
+            "avg_model_relevance": model_avg,
+            "model_scored": row[3] or 0,
+            "avg_manual_relevance": row[4] or 0,
+            "manual_scored": row[5] or 0,
+            "avg_unknown_relevance": row[6] or 0,
+            "unknown_scored": row[7] or 0,
+            "avg_all_scored_relevance": row[8] or 0,
         }
     finally:
         conn.close()
@@ -1680,23 +1828,42 @@ def _reanalyze_article_unlocked(ctx: WebContext, article_id: int, data: Optional
         return {"ok": False, "error": f"LLM 初始化失败，请检查配置: {e}"}, 500
 
     article = dict(item)
-    # 缺摘要时先尝试 OpenAlex/Crossref 补全，避免"仅凭标题"解读
-    if not (article.get("abstract") or "").strip() and article.get("doi"):
-        try:
-            work, source = _lookup_doi_metadata(ctx, article["doi"])
-            if work.get("abstract"):
-                ctx.db.update_article_fields(article_id, abstract=work["abstract"])
-                article["abstract"] = work["abstract"]
-                logger.info("解读前按 DOI 补全摘要（来源 %s）: article_id=%s", source, article_id)
-        except Exception:  # noqa: BLE001 - 补全失败不阻断解读
-            pass
+    data = data or {}
+    requested_mode = str(data.get("mode") or "").strip().lower()
+    if requested_mode not in {"", "abstract_translation", "fulltext_analysis"}:
+        return {"ok": False, "error": "mode 必须是 abstract_translation 或 fulltext_analysis"}, 400
+    # 兼容旧客户端：fetch_fulltext=true 等价于全文解读；省略 mode 时沿用已有证据。
+    if not requested_mode:
+        requested_mode = "fulltext_analysis" if data.get("fetch_fulltext") else (
+            "fulltext_analysis" if article.get("evidence_level") == "FULLTEXT" else "abstract_translation"
+        )
+    force_abstract = requested_mode == "abstract_translation"
+    force_fulltext = requested_mode == "fulltext_analysis" and bool(data.get("fetch_fulltext"))
+    if force_abstract:
+        # 即使文章曾保存过全文，显式摘要模式也只翻译摘要。
+        article["evidence_level"] = "ABSTRACT_ONLY"
 
-    # 可选：先抓全文再解读（粗筛模式下按需深读的入口）
-    if data.get("fetch_fulltext"):
+    # 摘要模式优先补全摘要，但不因已有全文而切换到全文解读。
+    if force_abstract or not (article.get("abstract") or "").strip():
+        if not (article.get("abstract") or "").strip() and article.get("doi"):
+            try:
+                work, source = _lookup_doi_metadata(ctx, article["doi"])
+                if work.get("abstract"):
+                    ctx.db.update_article_fields(article_id, abstract=work["abstract"])
+                    article["abstract"] = work["abstract"]
+                    logger.info("解读前按 DOI 补全摘要（来源 %s）: article_id=%s", source, article_id)
+            except Exception:  # noqa: BLE001 - 补全失败不阻断解读
+                pass
+
+    # 仅全文模式且明确要求取全文时才访问全文抓取层。
+    if force_fulltext:
         try:
             from core.fetcher import JournalFetcher
             fetcher = JournalFetcher(ctx.config)
-            fr = fetcher.fetch_fulltext_with_status(article)
+            try:
+                fr = fetcher.fetch_fulltext_with_status(article)
+            finally:
+                fetcher.close()
             ev = getattr(fr.evidence_level, "value", str(fr.evidence_level))
             updates = {
                 "fetch_status": getattr(fr.fetch_status, "value", str(fr.fetch_status)),
@@ -1731,11 +1898,14 @@ def _reanalyze_article_unlocked(ctx: WebContext, article_id: int, data: Optional
 
     from core.analyzer import PROMPT_VERSION
     import hashlib as _hashlib
-    input_text = article.get("fulltext_text") or article.get("abstract") or ""
+    input_text = (article.get("abstract") or "") if force_abstract else (
+        article.get("fulltext_text") or article.get("abstract") or ""
+    )
     now = datetime.now().isoformat(timespec="seconds")
     ctx.db.update_article_fields(
         article_id,
         analysis=result["analysis"], analysis_status="ok",
+        analysis_evidence_level=result.get("evidence_level"),
         analysis_model=analyzer.model, analysis_prompt_version=PROMPT_VERSION,
         analysis_input_hash=_hashlib.sha256(
             (input_text + "|" + PROMPT_VERSION).encode("utf-8")).hexdigest(),
@@ -1759,48 +1929,126 @@ def _reanalyze_article(ctx: WebContext, article_id: int, data: Optional[dict] = 
         lock.release()
 
 
-def _zotero_push(ctx: WebContext, article_id: int) -> tuple[dict[str, Any], int]:
+def _process_background_batch(ctx: WebContext, kind: str, ids: list[int], options: dict,
+                              config: dict, resources: Optional[dict] = None) -> list[dict]:
+    resources = resources if resources is not None else {}
+    snapshot = copy.copy(ctx)
+    snapshot.config = config
+    if kind == "zotero":
+        # Share the same guard and item synchronization with the synchronous API.
+        with _zotero_lock:
+            from integrations.zotero_client import ZoteroClient
+            if "zotero" not in resources:
+                try:
+                    resources["zotero"] = ZoteroClient(config)
+                except Exception:
+                    resources["zotero"] = None
+            client = resources["zotero"]
+            if client is None:
+                return [{"id": aid, "ok": False, "error": "无法连接 Zotero，请检查配置"} for aid in ids]
+            results = []
+            for aid in ids:
+                try:
+                    results.append(_sync_zotero_item(snapshot, client, aid))
+                except Exception:
+                    rows = ctx.db.get_articles_by_ids([aid])
+                    safe = bool(rows and (rows[0].get("doi") or rows[0].get("zotero_key")))
+                    results.append({"id": aid, "ok": False, "retryable": safe,
+                                    "error": "Zotero 处理失败" + ("，可重试" if safe else "，请先核对远端条目，避免重复创建")})
+            return results
+    before = {row["id"]: row for row in ctx.db.get_articles_by_ids(ids)}
+    request = {"ids": ids, "limit": len(ids)}
+    if options.get("provider"):
+        request["provider"] = options["provider"]
+    _batch_translate_titles(snapshot, request)
+    after = {row["id"]: row for row in ctx.db.get_articles_by_ids(ids)}
+    results = []
+    for aid in ids:
+        old = before.get(aid, {})
+        translated = bool((after.get(aid, {}).get("title_zh") or "").strip())
+        results.append({"id": aid, "title": old.get("title") or "", "ok": translated,
+                        "outcome": "skipped" if old.get("title_zh") else "translated" if translated else "failed",
+                        **({} if translated else {"error": "文献不存在、翻译失败或译文未保存，请重试"})})
+    return results
+
+
+def _start_background_batch(ctx: WebContext, data: dict, retry_of: Optional[str] = None):
+    resources = {}
+    processor = lambda kind, ids, options, config: _process_background_batch(ctx, kind, ids, options, config, resources)
+    try:
+        if retry_of:
+            task = ctx.runner.batch.retry(retry_of, ctx.config, processor)
+        else:
+            kind = data.get("kind")
+            ids = article_ids(data.get("ids"))
+            options = {}
+            provider = data.get("provider")
+            if provider is not None:
+                if kind != "translate" or not isinstance(provider, str) or provider not in {"mymemory", "libretranslate"}:
+                    raise BatchTaskError("无效的翻译提供方")
+                options["provider"] = provider
+            task = ctx.runner.batch.submit(kind, ids, options, ctx.config, processor,
+                                           request_id=data.get("request_id"))
+        return {"ok": True, "task": task, "task_id": task["task_id"]}, 202
+    except BatchTaskError as exc:
+        return {"ok": False, "error": str(exc)}, exc.status
+
+
+_zotero_lock = threading.Lock()
+
+
+def _sync_zotero_item(ctx: WebContext, client, article_id: int) -> dict[str, Any]:
     item = _get_article_detail(ctx, article_id)
     if item is None:
-        return {"ok": False, "error": "article not found"}, 404
-    if item.get("zotero_key"):
-        return {"ok": True, "key": item["zotero_key"], "already": True}, 200
-    try:
-        from integrations.zotero_client import ZoteroClient
-        client = ZoteroClient(ctx.config)
-        key = client.push_article(item)
-    except Exception as e:  # noqa: BLE001 - 推送失败原因需要回传前端
-        logger.error("Zotero 推送失败: %s", e, exc_info=True)
-        return {"ok": False, "error": f"推送失败: {e}"}, 500
-    ctx.db.update_article_fields(article_id, zotero_key=key)
-    return {"ok": True, "key": key}, 200
+        return {"ok": False, "id": article_id, "error": "article not found"}
+    result = client.sync_article(
+        item, save_key=lambda key: ctx.db.update_article_fields(article_id, zotero_key=key))
+    return {**result, "id": article_id, "title": item.get("title") or ""}
+
+
+def _zotero_push(ctx: WebContext, article_id: int) -> tuple[dict[str, Any], int]:
+    with _zotero_lock:
+        if _get_article_detail(ctx, article_id) is None:
+            return {"ok": False, "error": "article not found"}, 404
+        try:
+            from integrations.zotero_client import ZoteroClient
+            client = ZoteroClient(copy.deepcopy(ctx.config))
+            result = _sync_zotero_item(ctx, client, article_id)
+            return result, 200 if result["ok"] else 500
+        except Exception:
+            logger.error("Zotero 推送失败", exc_info=True)
+            return {"ok": False, "error": "Zotero 推送失败，请检查连接后重试"}, 500
 
 
 def _zotero_batch(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any], int]:
-    ids = [int(i) for i in (data.get("ids") or []) if str(i).isdigit()][:100]
-    if not ids:
-        return {"ok": False, "error": "ids 不能为空"}, 400
-    try:
-        from integrations.zotero_client import ZoteroClient
-        client = ZoteroClient(ctx.config)
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": str(e)}, 400
-    pushed, skipped, failed = 0, 0, []
-    for aid in ids:
-        item = _get_article_detail(ctx, aid)
-        if item is None:
-            failed.append({"id": aid, "error": "not found"})
-            continue
-        if item.get("zotero_key"):
-            skipped += 1
-            continue
+    raw_ids = data.get("ids")
+    if (not isinstance(raw_ids, list) or not raw_ids or
+            any(isinstance(i, bool) or not str(i).isdigit() or int(i) <= 0 for i in raw_ids)):
+        return {"ok": False, "error": "ids 必须为非空的正整数列表"}, 400
+    ids = list(dict.fromkeys(int(i) for i in raw_ids))
+    if len(ids) > 100:
+        return {"ok": False, "error": "每批最多 100 篇，请分批推送", "limit": 100}, 400
+    with _zotero_lock:
         try:
-            key = client.push_article(item)
-            ctx.db.update_article_fields(aid, zotero_key=key)
-            pushed += 1
-        except Exception as e:  # noqa: BLE001
-            failed.append({"id": aid, "error": str(e)[:200]})
-    return {"ok": True, "pushed": pushed, "skipped": skipped, "failed": failed}, 200
+            from integrations.zotero_client import ZoteroClient
+            client = ZoteroClient(copy.deepcopy(ctx.config))
+        except Exception:
+            return {"ok": False, "error": "无法连接 Zotero，请检查配置"}, 400
+        pushed, skipped, failed, results = 0, 0, [], []
+        for aid in ids:
+            try:
+                result = _sync_zotero_item(ctx, client, aid)
+            except Exception:
+                result = {"ok": False, "id": aid, "error": "Zotero 推送失败，请重试"}
+            results.append(result)
+            if not result["ok"]:
+                failed.append(result)
+            elif result.get("already"):
+                skipped += 1
+            else:
+                pushed += 1
+        return {"ok": True, "pushed": pushed, "skipped": skipped, "failed": failed,
+                "results": results, "partial": any(r.get("warnings") or not r["ok"] for r in results)}, 200
 
 
 def _zotero_test(ctx: WebContext, data: Optional[dict[str, Any]] = None) -> tuple[dict[str, Any], int]:
@@ -1881,27 +2129,45 @@ def _run_tool(ctx: WebContext, data: dict[str, Any], kind: str) -> tuple[dict[st
 def _trends_view(ctx: WebContext, query: dict[str, list[str]]) -> dict[str, Any]:
     months = _to_int(query.get("months", ["6"])[0], 6, 2, 24)
     threshold = float(ctx.config.get("relevance_threshold", 4))
+    score_columns = (
+        f"SUM(CASE WHEN {_MODEL_SCORE_SQL} THEN 1 ELSE 0 END), "
+        f"SUM(CASE WHEN {_MODEL_SCORE_SQL} AND relevance >= ? THEN 1 ELSE 0 END), "
+        f"SUM(CASE WHEN {_MANUAL_SCORE_SQL} AND relevance IS NOT NULL THEN 1 ELSE 0 END), "
+        f"SUM(CASE WHEN {_MANUAL_SCORE_SQL} AND relevance >= ? THEN 1 ELSE 0 END), "
+        f"SUM(CASE WHEN {_UNKNOWN_SCORE_SQL} THEN 1 ELSE 0 END), "
+        f"SUM(CASE WHEN {_UNKNOWN_SCORE_SQL} AND relevance >= ? THEN 1 ELSE 0 END)"
+    )
+
+    def score_row(row, *, label: str) -> dict[str, Any]:
+        return {
+            label: row[0], "total": row[1],
+            # Legacy aggregate retained for API compatibility; consumers that care
+            # about provenance must use the explicit groups below.
+            "relevant": (row[3] or 0) + (row[5] or 0) + (row[7] or 0),
+            "model_scored": row[2] or 0, "model_relevant": row[3] or 0,
+            "manual_scored": row[4] or 0, "manual_relevant": row[5] or 0,
+            "unknown_scored": row[6] or 0, "unknown_relevant": row[7] or 0,
+        }
+
     conn = ctx.connect_db()
     try:
         monthly = conn.execute(
             "SELECT strftime('%Y-%m', date(created_at, 'localtime')) AS m, COUNT(*), "
-            "SUM(CASE WHEN COALESCE(relevance, 0) >= ? THEN 1 ELSE 0 END) "
-            "FROM articles GROUP BY m ORDER BY m DESC LIMIT ?",
-            (threshold, months)).fetchall()
+            + score_columns + " FROM articles GROUP BY m ORDER BY m DESC LIMIT ?",
+            (threshold, threshold, threshold, months)).fetchall()
         journals = conn.execute(
-            "SELECT journal, COUNT(*) AS total, "
-            "SUM(CASE WHEN COALESCE(relevance, 0) >= ? THEN 1 ELSE 0 END) AS relevant "
-            "FROM articles WHERE journal IS NOT NULL AND trim(journal) != '' "
-            "GROUP BY journal ORDER BY total DESC, relevant DESC",
-            (threshold,)).fetchall()
+            "SELECT journal, COUNT(*) AS total, " + score_columns +
+            " FROM articles WHERE journal IS NOT NULL AND trim(journal) != '' "
+            "GROUP BY journal ORDER BY total DESC, journal",
+            (threshold, threshold, threshold)).fetchall()
         via = conn.execute(
             "SELECT COALESCE(discovered_via, 'rss') AS src, COUNT(*) FROM articles "
             "GROUP BY src ORDER BY 2 DESC").fetchall()
         statuses = conn.execute(
             "SELECT COALESCE(read_status, '') AS st, COUNT(*) FROM articles GROUP BY st").fetchall()
         return {
-            "monthly": [{"month": r[0], "total": r[1], "relevant": r[2] or 0} for r in monthly],
-            "journals": [{"journal": r[0], "total": r[1], "relevant": r[2] or 0} for r in journals],
+            "monthly": [score_row(r, label="month") for r in monthly],
+            "journals": [score_row(r, label="journal") for r in journals],
             "discovered_via": [{"via": r[0], "count": r[1]} for r in via],
             "read_status": [{"status": r[0] or "未加入清单", "count": r[1]} for r in statuses],
         }
@@ -2253,6 +2519,17 @@ class Handler(BaseHTTPRequestHandler):
                     self._json_response({"ok": False, "error": f"查询失败: {exc}"}, code=502)
                 return
 
+            if path == "/api/batch-tasks":
+                self._json_response({"ok": True, "items": [task_view(row) for row in self.ctx.db.list_batch_tasks()]})
+                return
+
+            if path.startswith("/api/batch-tasks/"):
+                task_id = path.removeprefix("/api/batch-tasks/")
+                row = self.ctx.db.get_batch_task(task_id)
+                self._json_response({"ok": True, "task": task_view(row)} if row else
+                                    {"ok": False, "error": "任务不存在"}, code=200 if row else 404)
+                return
+
             if path == "/api/status":
                 self._json_response({
                     "task": _task_http_view(self.ctx),
@@ -2522,6 +2799,15 @@ class Handler(BaseHTTPRequestHandler):
                             srv.shutdown()
 
                     threading.Thread(target=_graceful_stop, daemon=True, name="web-shutdown").start()
+                return
+
+            if path == "/api/batch-tasks" or (path.startswith("/api/batch-tasks/") and path.endswith("/retry")):
+                if not self._require_token():
+                    return
+                data = _read_json_body(self) or {}
+                retry_of = path.removeprefix("/api/batch-tasks/").removesuffix("/retry") if path.endswith("/retry") else None
+                payload, code = _start_background_batch(self.ctx, data, retry_of=retry_of)
+                self._json_response(payload, code=code)
                 return
 
             if path == "/api/run":

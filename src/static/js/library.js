@@ -180,35 +180,13 @@ const Library = {
   async translateTitles() {
     const btn = document.getElementById("translateBtn");
     const items = this.lastItems || [];
-    if (!items.length) {
-      alert("当前页没有文献，请先加载文献库");
-      return;
-    }
-    if (!confirm(`用免费 MyMemory 接口翻译当前页 ${items.length} 条标题？（有日配额，失败会自动重试一次）`)) return;
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = "翻译中…";
-    }
+    if (!items.length) return alert("当前页没有文献，请先加载文献库");
+    if (!confirm(`提交当前页 ${items.length} 条标题的后台翻译？可在任务页查看进度。`)) return;
+    if (btn) { btn.disabled = true; btn.textContent = "提交中…"; }
     try {
-      const res = await API.post("/api/articles/translate", {
-        ids: items.map((a) => a.id),
-        limit: items.length,
-        provider: "mymemory",
-      });
-      if (!res.ok) throw new Error(res.error || "翻译失败");
-      alert(`当前页：新译 ${res.translated} · 已有/跳过 ${res.skipped} · 失败 ${res.failed}`);
-      if (res.failed > 0) {
-        alert("仍有失败条目，可再点一次「译标题」补译。");
-      }
-      this.load();
-    } catch (e) {
-      alert("翻译失败: " + e.message);
-    } finally {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = "译标题";
-      }
-    }
+      await BatchTasks.submit("translate", items.map(a => a.id));
+    } catch (e) { alert("后台翻译提交失败：" + e.message); }
+    finally { if (btn) { btn.disabled = false; btn.textContent = "译标题"; } }
   },
 
   journalMeta(a) {
@@ -217,10 +195,8 @@ const Library = {
     if (a.impact_factor != null && a.impact_factor !== "") {
       parts.push(`IF ${Number(a.impact_factor).toFixed(1)}`);
     }
-    // cas_zone 存 JCR 四分位 1-4，显示为 Q1…；无则退回「N区」
-    if (a.cas_zone) {
-      parts.push(`Q${a.cas_zone}`);
-    }
+    const zone = API.casZoneLabel(a.cas_zone);
+    if (zone) parts.push(`中科院 ${API.esc(zone)}`);
     return parts;
   },
 
@@ -289,6 +265,7 @@ const Library = {
       this.renderCards(data.items);
       this.renderRows(data.items);
       this.renderJournals(data.journals);
+      this.renderTopics(data.topic_names);
       this.renderPagination();
       summaryEl.textContent = `共 ${this.total} 篇` +
         (this.total > this.perPage ? ` · 第 ${this.page + 1}/${Math.ceil(this.total / this.perPage)} 页` : "");
@@ -390,7 +367,7 @@ const Library = {
         <td>${Number(a.relevance || 0).toFixed(1)}</td>
         <td>${API.esc(a.topic || "")}</td>
         <td>${API.esc(a.journal || "")}${a.impact_factor != null && a.impact_factor !== ""
-          ? `<div class="small muted">IF ${Number(a.impact_factor).toFixed(1)}${a.cas_zone ? " · Q" + a.cas_zone : ""}</div>`
+          ? `<div class="small muted">IF ${Number(a.impact_factor).toFixed(1)}${API.casZoneLabel(a.cas_zone) ? " · 中科院 " + API.esc(API.casZoneLabel(a.cas_zone)) : ""}</div>`
           : ""}</td>
         <td><span class="title-link" data-id="${a.id}">${
           a.title_zh ? `<div class="title-zh">${API.esc(a.title_zh)}</div>` : ""
@@ -472,14 +449,13 @@ const Library = {
   },
 
   async batchPushZotero() {
-    if (!this.selection.size) return;
-    if (!confirm(`确定把选中的 ${this.selection.size} 篇推送到 Zotero 吗？`)) return;
+    if (!this.selection.size || this.zoteroBusy) return;
+    if (!confirm(`提交选中的 ${this.selection.size} 篇到 Zotero 后台任务？可在任务页查看进度和重试。`)) return;
+    this.zoteroBusy = true;
     try {
-      const resp = await API.post("/api/zotero/batch", { ids: [...this.selection] });
-      alert(`推送完成：成功 ${resp.pushed}，已存在 ${resp.skipped}` +
-            (resp.failed.length ? `，失败 ${resp.failed.length}` : ""));
-      this.load();
-    } catch (e) { alert("推送失败: " + e.message); }
+      await BatchTasks.submit("zotero", [...this.selection]);
+    } catch (e) { alert("Zotero 后台任务提交失败：" + e.message); }
+    finally { this.zoteroBusy = false; }
   },
 
   async batchAddToTopic() {
@@ -545,6 +521,27 @@ const Library = {
       opt.textContent = j;
       if (j === current) opt.selected = true;
       sel.appendChild(opt);
+    }
+  },
+
+  /** 方向筛选/手动添加下拉按服务端当前生效的子方向表刷新（保留首项与已选值） */
+  renderTopics(names) {
+    if (!names || !names.length) return;  // 服务端未提供时保留页面内置选项
+    for (const id of ["topic", "maTopic"]) {
+      const sel = document.getElementById(id);
+      if (!sel) continue;
+      const first = sel.options[0];  // “全部方向” / “方向（可选）”
+      const current = sel.value;
+      sel.innerHTML = "";
+      if (first) sel.appendChild(first);
+      for (const n of names) {
+        const opt = document.createElement("option");
+        opt.value = n;
+        opt.textContent = n;
+        if (n === current) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      if ([...sel.options].some((o) => o.value === current)) sel.value = current;
     }
   },
 

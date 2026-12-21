@@ -184,6 +184,77 @@ class TestSettingsSave(unittest.TestCase):
         view = web_server._settings_view(ctx)
         self.assertTrue(view["openalex"]["api_key_set"])
 
+    def test_score_budget_save_and_view(self):
+        """每轮评分预算：保存落盘、运行时热更新、GET 回显。"""
+        tmp = tempfile.mkdtemp()
+        cfg = _make_tmp_config(tmp, "processing:\n  max_score_articles_per_run: 100")
+        ctx = self._ctx(cfg)
+        payload, code = web_server._save_settings(ctx, {"processing.max_score_articles_per_run": 400})
+        self.assertEqual(code, 200)
+        self.assertIn("processing.max_score_articles_per_run", payload["changed"])
+        self.assertEqual((ctx.config.get("processing") or {}).get("max_score_articles_per_run"), 400)
+        self.assertIn("max_score_articles_per_run: 400", open(cfg, encoding="utf-8").read())
+        view = web_server._settings_view(ctx)
+        self.assertEqual(view["processing"]["max_score_articles_per_run"], 400)
+
+    def test_score_budget_boundary_and_invalid(self):
+        """0/负数夹取到 1，超大值夹取到 5000，非数字 400。"""
+        tmp = tempfile.mkdtemp()
+        cfg = _make_tmp_config(tmp)
+        ctx = self._ctx(cfg)
+        payload, code = web_server._save_settings(ctx, {"processing.max_score_articles_per_run": 0})
+        self.assertEqual(code, 200)
+        self.assertEqual((ctx.config.get("processing") or {}).get("max_score_articles_per_run"), 1)
+        payload, code = web_server._save_settings(ctx, {"processing.max_score_articles_per_run": 99999})
+        self.assertEqual(code, 200)
+        self.assertEqual((ctx.config.get("processing") or {}).get("max_score_articles_per_run"), 5000)
+        payload, code = web_server._save_settings(ctx, {"processing.max_score_articles_per_run": "abc"})
+        self.assertEqual(code, 400)
+
+    def test_enable_scheduler_toggle_starts_and_stops_thread(self):
+        """设置页开关驱动调度线程：开启即启动、关闭即停止，且落盘与运行时同步。"""
+        tmp = tempfile.mkdtemp()
+        cfg = _make_tmp_config(tmp, "web:\n  enable_scheduler: false")
+        ctx = self._ctx(cfg)
+        self.addCleanup(ctx.runner.stop_scheduler)
+        self.assertFalse(ctx.enable_scheduler)
+        self.assertIsNone(ctx.runner._scheduler_thread)
+
+        payload, code = web_server._save_settings(ctx, {"web.enable_scheduler": True})
+        self.assertEqual(code, 200)
+        self.assertIn("web.enable_scheduler", payload["changed"])
+        self.assertIn("enable_scheduler: true", open(cfg, encoding="utf-8").read())
+        self.assertTrue(ctx.enable_scheduler)          # 运行时热更新
+        self.assertTrue(web_server._settings_view(ctx)["web"]["enable_scheduler"])
+        self.assertIsNotNone(ctx.runner._scheduler_thread)
+        self.assertTrue(ctx.runner._scheduler_thread.is_alive())
+
+        payload, code = web_server._save_settings(ctx, {"web.enable_scheduler": False})
+        self.assertEqual(code, 200)
+        self.assertFalse(ctx.enable_scheduler)
+        self.assertIn("enable_scheduler: false", open(cfg, encoding="utf-8").read())
+        self.assertTrue(ctx.runner._scheduler_stop.is_set())  # 旧线程已通知退出
+        self.assertIsNone(ctx.runner._scheduler_thread)
+
+    def test_run_time_change_without_enable_starts_nothing(self):
+        """未开启定时调度时改运行时间：保存成功但不启动调度线程。"""
+        tmp = tempfile.mkdtemp()
+        cfg = _make_tmp_config(tmp)
+        ctx = self._ctx(cfg)
+        payload, code = web_server._save_settings(ctx, {"scheduler.run_time": "09:30"})
+        self.assertEqual(code, 200)
+        self.assertFalse(ctx.enable_scheduler)
+        self.assertIsNone(ctx.runner._scheduler_thread)
+
+    def test_enable_scheduler_requires_json_bool(self):
+        tmp = tempfile.mkdtemp()
+        cfg = _make_tmp_config(tmp)
+        before = open(cfg, encoding="utf-8").read()
+        ctx = self._ctx(cfg)
+        payload, code = web_server._save_settings(ctx, {"web.enable_scheduler": "yes"})
+        self.assertEqual(code, 400)
+        self.assertEqual(open(cfg, encoding="utf-8").read(), before)
+
     def test_invalid_config_not_written(self):
         tmp = tempfile.mkdtemp()
         cfg = _make_tmp_config(tmp)
@@ -201,6 +272,149 @@ class TestSettingsSave(unittest.TestCase):
         ctx = self._ctx(cfg)
         web_server._save_settings(ctx, {"relevance_threshold": 5})
         self.assertEqual([f for f in os.listdir(tmp) if f.endswith(".tmp")], [])
+
+
+class TestProviderAndTopicsSave(unittest.TestCase):
+    """提供方名非法必须整单拒绝（不得把 model/base_url/api_key 写到别的提供方名下）；
+    研究方向键随请求出现即生效，空列表=显式清空。"""
+
+    def _ctx(self, cfg_path):
+        return web_server.WebContext(config_path=cfg_path)
+
+    def test_empty_provider_rejected_without_polluting(self):
+        tmp = tempfile.mkdtemp()
+        cfg = _make_tmp_config(tmp)
+        ctx = self._ctx(cfg)
+        payload, code = web_server._save_settings(ctx, {
+            "llm.provider": "",
+            "llm.base_url": "https://api.third-party.example/v1",
+            "llm.model": "third-model",
+            "llm.api_key": "sk-third",
+        })
+        self.assertEqual(code, 400)
+        self.assertIn("提供方名不能为空", payload["error"])
+        text = open(cfg, encoding="utf-8").read()
+        self.assertNotIn("api.third-party.example", text)  # 不得写进 deepseek 分节
+        self.assertNotIn("third-model", text)
+        self.assertIn("https://api.deepseek.com", text)
+
+    def test_invalid_provider_name_rejected_without_orphan_section(self):
+        tmp = tempfile.mkdtemp()
+        cfg = _make_tmp_config(tmp)
+        ctx = self._ctx(cfg)
+        before = open(cfg, encoding="utf-8").read()
+        for bad in ("api.gptsapi", "智谱", "open ai"):
+            with self.subTest(provider=bad):
+                payload, code = web_server._save_settings(ctx, {
+                    "llm.provider": bad,
+                    "llm.base_url": "https://api.third-party.example/v1",
+                    "llm.model": "third-model",
+                    "llm.api_key": "sk-third",
+                })
+                self.assertEqual(code, 400)
+                self.assertIn("提供方名", payload["error"])
+                self.assertEqual(before, open(cfg, encoding="utf-8").read())
+        view = web_server._settings_view(ctx)
+        self.assertEqual(view["llm"]["provider"], "deepseek")
+
+    def test_valid_new_provider_still_saves(self):
+        tmp = tempfile.mkdtemp()
+        cfg = _make_tmp_config(tmp)
+        ctx = self._ctx(cfg)
+        payload, code = web_server._save_settings(ctx, {
+            "llm.provider": "siliconflow",
+            "llm.base_url": "https://api.siliconflow.example/v1",
+            "llm.model": "Qwen2.5-72B",
+            "llm.api_key": "sk-sf",
+        })
+        self.assertEqual(code, 200)
+        self.assertIn("llm.provider", payload["changed"])
+        self.assertEqual(ctx.config["llm"]["provider"], "siliconflow")
+        sf = ctx.config["llm"]["siliconflow"]
+        self.assertEqual(sf["base_url"], "https://api.siliconflow.example/v1")
+        self.assertEqual(sf["api_key"], "sk-sf")
+
+    def test_research_topics_replace_and_explicit_clear(self):
+        tmp = tempfile.mkdtemp()
+        cfg = _make_tmp_config(tmp, "research_topics:\n- 机器学习势函数\n")
+        ctx = self._ctx(cfg)
+        payload, code = web_server._save_settings(ctx, {"research_topics": ["cof", "除铀"]})
+        self.assertEqual(code, 200)
+        self.assertEqual(ctx.config["research_topics"], ["cof", "除铀"])
+        # 空列表 = 显式清空（前端脏字段 diff 保证只有用户真的清空才会提交）
+        payload, code = web_server._save_settings(ctx, {"research_topics": []})
+        self.assertEqual(code, 200)
+        self.assertEqual(ctx.config["research_topics"], [])
+
+    def test_research_topics_absent_keeps_existing(self):
+        tmp = tempfile.mkdtemp()
+        cfg = _make_tmp_config(tmp, "research_topics:\n- 机器学习势函数\n")
+        ctx = self._ctx(cfg)
+        payload, code = web_server._save_settings(ctx, {"relevance_threshold": 5})
+        self.assertEqual(code, 200)
+        self.assertEqual(ctx.config["research_topics"], ["机器学习势函数"])
+
+
+class TestDigestAndGroupsSave(unittest.TestCase):
+    """设置页保存 digest.categories / topic_groups：类型校验、冲突拒绝、视图回显。"""
+
+    def _ctx(self, cfg_path):
+        return web_server.WebContext(config_path=cfg_path)
+
+    def test_digest_categories_saved_and_validated(self):
+        tmp = tempfile.mkdtemp()
+        cfg = _make_tmp_config(tmp)
+        ctx = self._ctx(cfg)
+        payload, code = web_server._save_settings(ctx, {"digest.categories": False})
+        self.assertEqual(code, 200)
+        self.assertEqual((ctx.config.get("digest") or {}).get("categories"), False)
+        payload, code = web_server._save_settings(ctx, {"digest.categories": "yes"})
+        self.assertEqual(code, 400)
+
+    def test_digest_categories_false_conflicts_with_limits(self):
+        tmp = tempfile.mkdtemp()
+        extra = "digest:\n  daily:\n    category_limits:\n      mlip: {min: 1, max: 2}\n"
+        cfg = _make_tmp_config(tmp, extra)
+        ctx = self._ctx(cfg)
+        before = open(cfg, encoding="utf-8").read()
+        payload, code = web_server._save_settings(ctx, {"digest.categories": False})
+        self.assertEqual(code, 400)
+        self.assertIn("未保存", payload["error"])
+        self.assertEqual(before, open(cfg, encoding="utf-8").read())
+
+    def test_topic_groups_save_clear_and_invalid(self):
+        tmp = tempfile.mkdtemp()
+        cfg = _make_tmp_config(tmp)
+        ctx = self._ctx(cfg)
+        payload, code = web_server._save_settings(ctx, {"topic_groups": [
+            {"name": "催化 / 反应机理", "keywords": ["catalysis", " photocatalysis "]},
+        ]})
+        self.assertEqual(code, 200)
+        self.assertEqual((ctx.config.get("topic_groups") or [{}])[0]["keywords"],
+                         ["catalysis", "photocatalysis"])
+        # 空列表 = 恢复内置分组
+        payload, code = web_server._save_settings(ctx, {"topic_groups": []})
+        self.assertEqual(code, 200)
+        self.assertEqual(ctx.config.get("topic_groups"), [])
+        # 非法整单拒绝（运行时静默回退会掩盖错误，必须在保存时拦下）
+        for bad in ("not-a-list", [{"name": "no keywords"}],
+                    [{"keywords": ["x"]}], [{"name": "x", "keywords": []}]):
+            with self.subTest(bad=bad):
+                payload, code = web_server._save_settings(ctx, {"topic_groups": bad})
+                self.assertEqual(code, 400)
+                self.assertIn("topic_groups", payload["error"])
+
+    def test_view_exposes_digest_and_groups(self):
+        tmp = tempfile.mkdtemp()
+        extra = ("digest:\n  categories: false\n"
+                 "topic_groups:\n- name: 催化\n  keywords:\n  - catalysis\n")
+        cfg = _make_tmp_config(tmp, extra)
+        ctx = self._ctx(cfg)
+        view = web_server._settings_view(ctx)
+        self.assertFalse(view["digest"]["categories"])
+        self.assertFalse(view["digest"]["category_limits_configured"])
+        self.assertEqual(view["topic_groups"],
+                         [{"name": "催化", "keywords": ["catalysis"]}])
 
 
 class TestSmtpSettings(unittest.TestCase):

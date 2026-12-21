@@ -164,6 +164,7 @@
             <span id="manualAddMsg" class="small"></span>
           </div>
         </div>
+        <div id="batchTaskNotice" aria-live="polite"></div>
         <div id="summary" class="small" style="margin-bottom:12px;"></div>
 
         <!-- 清理低分：页内确认（不依赖浏览器弹窗） -->
@@ -306,7 +307,7 @@
         <h2>趋势</h2>
         <p class="lede">入库量、方向分布与源质量的长期变化。</p>
       </div>
-      <div class="card"><h3>月度入库 / 相关数</h3><div id="trendMonthly" class="trend-bars"></div></div>
+      <div class="card"><h3>月度入库 / 评分来源</h3><div id="trendMonthly" class="trend-bars"></div></div>
       <div class="card"><h3>各期刊入库数量</h3><div id="trendJournals" class="trend-bars"></div></div>
       <div class="row" style="gap:16px;">
         <div class="card" style="flex:1;"><h3>发现来源</h3><div id="trendVia" class="trend-bars"></div></div>
@@ -399,6 +400,11 @@
         <h3>任务状态</h3>
         <div id="statusBox" class="small"></div>
       </div>
+      <div class="card">
+        <h3>后台推送与翻译</h3>
+        <p class="small muted">关闭页面后任务继续运行；失败或中断后可手动重试未完成项。</p>
+        <div id="batchTaskList" aria-live="polite"></div>
+      </div>
     </section>
 
     <!-- ══ 07 设置 ══ -->
@@ -409,9 +415,9 @@
       </div>
       <div class="settings-grid" id="settingsContent"></div>
       <div class="card">
-        <h3>期刊影响因子</h3>
+        <h3>期刊指标</h3>
         <p class="small muted" style="margin-top:0;">
-          指标保存在本地 journal_metrics 表。可用内置种子重置（会覆盖手工修改）。
+          影响因子与中科院分区保存在本地 journal_metrics 表。可用内置种子重置（会覆盖手工修改）。
         </p>
         <div class="row">
           <button class="secondary" onclick="Settings.reseedMetrics()" title="用代码内置种子覆盖">重置内置种子</button>
@@ -453,6 +459,7 @@
 <script src="/static/js/trends.js"></script>
 <script src="/static/js/chat.js"></script>
 <script src="/static/js/article_detail.js"></script>
+<script src="/static/js/batch_tasks.js"></script>
 <script src="/static/js/library.js"></script>
 <script src="/static/js/journals.js"></script>
 <script src="/static/js/reports.js"></script>

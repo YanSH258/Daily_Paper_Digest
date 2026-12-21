@@ -121,7 +121,7 @@ class ExploreZoteroTests(unittest.TestCase):
         self.zot.everything.side_effect = lambda data: data
         self.zot.collections.return_value = [{"data": {"name": "探索", "key": "COLL0001"}}]
         self.zot.items.return_value = []
-        self.zot.item_template.side_effect = lambda kind: {"itemType": kind}
+        self.zot.item_template.side_effect = lambda kind, **kwargs: {"itemType": kind}
         self.zot.update_item.return_value = True
 
     def test_existing_both_doi_casings(self):
@@ -136,24 +136,29 @@ class ExploreZoteroTests(unittest.TestCase):
                 self.assertEqual(data["tags"], [{"tag": "old"}, {"tag": "MOF"}])
                 self.db.update_article_fields.assert_called_with(5, zotero_key="ABCD1234")
         self.zot.create_items.assert_not_called()
-        self.zot.attachment_simple.assert_not_called()
+        self.zot.upload_attachments.assert_not_called()
 
     @patch("requests.get")
     def test_create_collection_note_and_pdf(self, get):
         self.zot.collections.return_value = []
         self.zot.create_collections.return_value = {"success": {"0": "COLL0002"}}
-        self.zot.create_items.side_effect = [{"success": {"0": "ABCD1234"}}, {"success": {"0": "NOTE1234"}}]
-        self.zot.attachment_simple.return_value = {"success": [{}]}
+        self.zot.create_items.side_effect = [
+            {"success": {"0": "ABCD1234"}},
+            {"success": {"0": "NOTE1234"}},
+            {"success": {"0": "ATT12345"}},
+        ]
+        self.zot.upload_attachments.return_value = {"success": [{}]}
         get.return_value.content = b"%PDF" + b"0" * 1200
         p = dict(self.p, ai_reason="<test>", fulltext_url="https://example.org/paper.pdf")
         report = push(self.config, self.options, [p], self.db)
         self.assertEqual(report, "Zotero 新增 1 篇，已存在 0 篇")
-        article, note = [call.args[0][0] for call in self.zot.create_items.call_args_list]
+        article, note, att = [call.args[0][0] for call in self.zot.create_items.call_args_list]
         self.assertEqual(article["collections"], ["COLL0002"])
         self.assertEqual(article["date"], "2023")
         self.assertEqual(note["parentItem"], "ABCD1234")
         self.assertIn("&lt;test&gt;", note["note"])
-        self.zot.attachment_simple.assert_called_once()
+        self.assertEqual(att["parentItem"], "ABCD1234")
+        self.zot.upload_attachments.assert_called_once()
         self.db.update_article_fields.assert_called_once_with(5, zotero_key="ABCD1234")
 
     def test_partial_failure_and_cache(self):
